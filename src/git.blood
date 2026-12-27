@@ -1,0 +1,459 @@
+namespace bloodcode.git
+
+// Git status: runs `git status --porcelain=v2 --branch -z` and parses its output.
+// Format: https://git-scm.com/docs/git-status, "Porcelain Format Version 2".
+
+/// What happened to a file on one side. `index` compares HEAD with the staged content,
+/// `worktree` compares the staged content with the file on disk.
+@derive(Copy, Eq, Show)
+pub enum GitState {
+    Unmodified,
+    Modified,
+    TypeChanged,
+    Added,
+    Deleted,
+    Renamed,
+    Copied,
+    Unmerged,
+    Untracked,
+    Ignored,
+}
+
+/// Paths are relative to the root of the repository, NOT to the `root` given to `git_status`,
+/// which may be a directory inside the repository. An untracked or ignored directory is one entry
+/// whose path ends in "/".
+///
+/// A conflicted file is `Unmerged` on both sides; an untracked (ignored) one is `Unmodified` in
+/// the index and `Untracked` (`Ignored`) in the worktree, so "staged" is `index` not `Unmodified`.
+@derive(Eq, Show)
+pub struct GitEntry {
+    pub path: str,
+    pub orig_path: Option<str>, // where a renamed or copied file came from
+    pub index: GitState,
+    pub worktree: GitState,
+}
+
+@derive(Eq, Show)
+pub struct GitStatus {
+    pub branch: Option<str>,   // `None` when HEAD is detached
+    pub commit: Option<str>,   // `None` before the first commit
+    pub upstream: Option<str>, // `None` when the branch tracks nothing
+    pub ahead: u64,            // both 0 without an upstream, or when the upstream was deleted
+    pub behind: u64,
+    pub entries: Vec<GitEntry>,
+}
+
+@derive(Eq, Show)
+pub enum GitError {
+    GitMissing,                // no `git` program on PATH
+    NotRepository,
+    Malformed { at: u64 },     // output not understood; `at` is the byte where the bad record starts
+    Failed { message: str },   // anything else, in git's own words
+}
+
+/// Runs git and waits for it. `root` is any directory of the working tree.
+///
+/// `core.fsmonitor` is switched off because a repository's own config can name a program there,
+/// which git would run just because the folder was opened. A `filter.<name>.clean` in that config
+/// can still run when git compares a changed file, so do not call this on an untrusted folder.
+pub fn git_status(root: str) -> GitStatus
+    needs { std.sys.Process, std.sys.Env }
+    fails { GitError }
+{
+    let cmd = std.sys.command("git")
+    for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", root.clone(), "status", "--porcelain=v2", "--branch", "-z"] {
+        std.sys.arg(mut cmd, a)
+    }
+    // Git exits with 128 for every fatal error, so only the message tells them apart, and it is
+    // translated unless the locale is C.
+    let env = ["$k=$v" for (k, v) in std.sys.Env.vars() if k != "LC_ALL"]
+    env.push("LC_ALL=C")
+    cmd.env = .Some(env)
+
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail GitError.GitMissing }
+            fail GitError.Failed { message: "could not run git: ${kind.message()}" }
+        }
+    }
+    match out.status {
+        .Code(code) => {
+            if code == 0 { return parse_status(out.stdout)? }
+            if out.stderr.contains("fatal: not a git repository") { fail GitError.NotRepository }
+            let said = out.stderr.trim()
+            fail GitError.Failed { message: if said.is_empty() { "git exited with code $code" } else { said } }
+        }
+        _ => fail GitError.Failed { message: "git did not exit normally" },
+    }
+}
+
+/// Parses the output of `git status --porcelain=v2 --branch -z`.
+///
+/// All or nothing: output that is cut short or not understood fails `Malformed`, because a status
+/// with files missing looks just like a clean one. Only a cut exactly between two records cannot
+/// be noticed. Unknown `#` headers are skipped, as git's documentation asks.
+pub fn parse_status(raw: str) -> GitStatus fails { GitError } {
+    let status = GitStatus {
+        branch: .None, commit: .None, upstream: .None, ahead: 0, behind: 0, entries: [],
+    }
+    let saw_head = false
+    let at: u64 = 0
+    while at < raw.len() {
+        let start = at
+        let rec = git_field(raw, start, start)?
+        at += rec.len() + 1
+        if rec.starts_with("# ") {
+            saw_head = git_header(mut status, rec, start)? || saw_head
+        } else if rec.starts_with("1 ") {
+            let (index, worktree) = git_states(rec, start)?
+            let path = git_path(rec, 8, start)?
+            status.entries.push(GitEntry { path: path.to_owned(), orig_path: .None, index, worktree })
+        } else if rec.starts_with("2 ") {
+            let (index, worktree) = git_states(rec, start)?
+            let path = git_path(rec, 9, start)?
+            let orig = git_field(raw, at, start)?
+            if orig.is_empty() { fail GitError.Malformed { at: start } }
+            at += orig.len() + 1
+            status.entries.push(GitEntry { path: path.to_owned(), orig_path: .Some(orig.to_owned()), index, worktree })
+        } else if rec.starts_with("u ") {
+            let path = git_path(rec, 10, start)?
+            status.entries.push(GitEntry { path: path.to_owned(), orig_path: .None, index: .Unmerged, worktree: .Unmerged })
+        } else if rec.starts_with("? ") {
+            let path = git_path(rec, 1, start)?
+            status.entries.push(GitEntry { path: path.to_owned(), orig_path: .None, index: .Unmodified, worktree: .Untracked })
+        } else if rec.starts_with("! ") {
+            let path = git_path(rec, 1, start)?
+            status.entries.push(GitEntry { path: path.to_owned(), orig_path: .None, index: .Unmodified, worktree: .Ignored })
+        } else {
+            fail GitError.Malformed { at: start }
+        }
+    }
+    if !saw_head { fail GitError.Malformed { at: raw.len() } }
+    status
+}
+
+/// The text from `at` up to the next NUL, which must be there.
+priv fn git_field(raw: str, at: u64, record: u64) -> view str from { raw } fails { GitError } {
+    let rest: view str = raw[at..raw.len()]
+    if std.bytes.find_byte_opt(rest, 0) is .Some(n) { return rest[0..n] }
+    fail GitError.Malformed { at: record }
+}
+
+/// Reads one "# <key> <value>" record; true if it was the one naming the branch.
+priv fn git_header(mut status: GitStatus, rec: str, record: u64) -> bool fails { GitError } {
+    let pair = try { rec[2..rec.len()].split_once(" ")? } catch { _ => return false }
+    let value = pair.after
+    match pair.before {
+        "branch.oid" => { if value != "(initial)" { status.commit = .Some(value) } }
+        "branch.head" => {
+            if value != "(detached)" { status.branch = .Some(value) }
+            return true
+        }
+        "branch.upstream" => { status.upstream = .Some(value) }
+        "branch.ab" => {
+            let counts = try { value.split_once(" ")? } catch {
+                _ => fail GitError.Malformed { at: record },
+            }
+            status.ahead = git_count(counts.before, "+", record)?
+            status.behind = git_count(counts.after, "-", record)?
+        }
+        _ => {}
+    }
+    false
+}
+
+priv fn git_count(text: str, sign: str, record: u64) -> u64 fails { GitError } {
+    try { std.num.parse_u64(text.strip_prefix(sign)?)? } catch {
+        _ => fail GitError.Malformed { at: record },
+    }
+}
+
+/// The two state letters of a "1 XY ..." or "2 XY ..." record.
+priv fn git_states(rec: str, record: u64) -> (GitState, GitState) fails { GitError } {
+    if rec.len() < 5 || rec.byte(4) != ' ' { fail GitError.Malformed { at: record } }
+    (git_state(rec.byte(2), record)?, git_state(rec.byte(3), record)?)
+}
+
+priv fn git_state(letter: u8, record: u64) -> GitState fails { GitError } {
+    match letter {
+        '.' => .Unmodified,
+        'M' => .Modified,
+        'T' => .TypeChanged,
+        'A' => .Added,
+        'D' => .Deleted,
+        'R' => .Renamed,
+        'C' => .Copied,
+        _ => fail GitError.Malformed { at: record },
+    }
+}
+
+/// The path that follows the first `skip` space-separated fields. It may contain spaces itself.
+priv fn git_path(rec: str, skip: u64, record: u64) -> view str from { rec } fails { GitError } {
+    let at: u64 = 0
+    for _ in 0..skip {
+        let rest: view str = rec[at..rec.len()]
+        let .Some(n) = std.bytes.find_byte_opt(rest, ' ') else { fail GitError.Malformed { at: record } }
+        if n == 0 { fail GitError.Malformed { at: record } }
+        at += n + 1
+    }
+    if at == rec.len() { fail GitError.Malformed { at: record } }
+    rec[at..rec.len()]
+}
+
+// ---- tests ----
+// The fixtures are the bytes git 2.43.0 wrote for throwaway repositories, one record per line.
+
+priv fn git_raw(records: Vec<str>) -> str {
+    let raw = ""
+    for r in records {
+        raw.push(r)
+        raw.push("\0")
+    }
+    raw
+}
+
+// Changes of every kind, read with `--ignored`.
+priv fn git_fixture_work() -> str {
+    git_raw([
+        "# branch.oid c63c0c608a535cef685bdf3cd8b8a98cde588a49",
+        "# branch.head main",
+        "1 A. N... 000000 100644 100644 0000000000000000000000000000000000000000 78981922613b2afb6025042ff6bd878ac1994e85 added.txt",
+        "1 MM N... 100644 100644 100644 49f33a8c6e8bb31f5d7c68f9c298cac55ec7cd85 54fc10a9f1146330bdb76008f7762e09d6fcb27b both.txt",
+        "1 .D N... 100644 100644 000000 4bcfe98e640c8284511312660fb8709b0afa888e 4bcfe98e640c8284511312660fb8709b0afa888e gone.txt",
+        "1 D. N... 100644 000000 000000 d905d9da82c97264ab6f4920e20242e088850ce9 0000000000000000000000000000000000000000 gone2.txt",
+        "1 .M N... 100644 100644 100644 0ff3bbb9c8bba2291654cd64067fa417ff54c508 0ff3bbb9c8bba2291654cd64067fa417ff54c508 mod.txt",
+        "1 .M N... 100644 100644 100755 28ce6a8b26aa170e1de65536fe8abe1832bd3242 28ce6a8b26aa170e1de65536fe8abe1832bd3242 mode.sh",
+        "1 M. N... 100644 100644 100644 0ff3bbb9c8bba2291654cd64067fa417ff54c508 e4ad0b7ebac4f7d353763552961a9d25ce1db835 staged.txt",
+        "2 RM N... 100644 100644 100644 0a5c03f07d47ef5307c762cda892a74eb944c955 0a5c03f07d47ef5307c762cda892a74eb944c955 R100 sub/new name.txt",
+        "old.txt",
+        "1 .T N... 100644 100644 120000 718f4d2ff533cf8ead8d3556cf43912bd245fbc4 718f4d2ff533cf8ead8d3556cf43912bd245fbc4 type.txt",
+        "? .gitignore",
+        "? café \n日.txt",
+        "? dir/",
+        "! x.log",
+    ])
+}
+
+priv fn git_fixture_conflicted() -> str {
+    git_raw([
+        "# branch.oid a930debb8b8cb2b97c03d26468a5ca67b3e8d56f",
+        "# branch.head main",
+        "u AA N... 000000 100644 100644 100644 0000000000000000000000000000000000000000 28ce6a8b26aa170e1de65536fe8abe1832bd3242 13e7564ea0c889e81bcba6f8e496b2a74cdb32fa both.txt",
+        "u UU N... 100644 100644 100644 100644 df967b96a579e45a18b8251732d16804b2e56a55 28ce6a8b26aa170e1de65536fe8abe1832bd3242 13e7564ea0c889e81bcba6f8e496b2a74cdb32fa c.txt",
+        "u DU N... 100644 000000 100644 100644 df967b96a579e45a18b8251732d16804b2e56a55 0000000000000000000000000000000000000000 13e7564ea0c889e81bcba6f8e496b2a74cdb32fa d.txt",
+    ])
+}
+
+priv fn git_fixture_upstream() -> str {
+    git_raw([
+        "# branch.oid 1e49187ad718df419e2ccc00f9c01448b554917f",
+        "# branch.head main",
+        "# branch.upstream origin/main",
+        "# branch.ab +2 -1",
+    ])
+}
+
+priv fn git_entry(path: str, index: GitState, worktree: GitState) -> GitEntry {
+    GitEntry { path: path.clone(), orig_path: .None, index, worktree }
+}
+
+// Where parsing `raw` fails, or `None` if it does not.
+priv fn git_bad_at(raw: str) -> Option<u64> {
+    try {
+        let _ = parse_status(raw)?
+        .None
+    } catch {
+        GitError.Malformed { at } => .Some(at),
+        _ => .Some(999999),
+    }
+}
+
+// Answers every command with `out`, or with exit code 99 if it is not the expected git call.
+priv layer GitFake(out: std.sys.Output): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let args: Vec<str> = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", "/some dir; x", "status", "--porcelain=v2", "--branch", "-z"]
+        let env: Vec<str> = ["LANG=de_DE.UTF-8", "LC_ALL=C"]
+        if cmd.program == "git" && cmd.args == args && cmd.env == .Some(env) { return out.clone() }
+        std.sys.Output { status: .Code(99), stdout: "", stderr: "unexpected command" }
+    }
+    ..
+}
+
+priv layer GitFakeError(kind: std.sys.IoKind): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.IoError { kind, path: cmd.program.clone() }
+    }
+    ..
+}
+
+priv fn git_status_given(status: std.sys.Exit, stdout: str, stderr: str) -> GitStatus
+    needs { std.sys.Process, std.sys.Env }
+    fails { GitError }
+{
+    let out = std.sys.Output { status, stdout: stdout.clone(), stderr: stderr.clone() }
+    provide { GitFake(out) } { git_status("/some dir; x")? }
+}
+
+test "every kind of change" {
+    let s = parse_status(git_fixture_work())?
+    assert s.branch == .Some("main")
+    assert s.commit == .Some("c63c0c608a535cef685bdf3cd8b8a98cde588a49")
+    assert s.upstream == .None
+    let want: Vec<GitEntry> = [
+        git_entry("added.txt", .Added, .Unmodified),
+        git_entry("both.txt", .Modified, .Modified),
+        git_entry("gone.txt", .Unmodified, .Deleted),
+        git_entry("gone2.txt", .Deleted, .Unmodified),
+        git_entry("mod.txt", .Unmodified, .Modified),
+        git_entry("mode.sh", .Unmodified, .Modified),
+        git_entry("staged.txt", .Modified, .Unmodified),
+        GitEntry { path: "sub/new name.txt", orig_path: .Some("old.txt"), index: .Renamed, worktree: .Modified },
+        git_entry("type.txt", .Unmodified, .TypeChanged),
+        git_entry(".gitignore", .Unmodified, .Untracked),
+        git_entry("café \n日.txt", .Unmodified, .Untracked),
+        git_entry("dir/", .Unmodified, .Untracked),
+        git_entry("x.log", .Unmodified, .Ignored),
+    ]
+    assert s.entries == want
+}
+
+test "conflicts" {
+    let s = parse_status(git_fixture_conflicted())?
+    let want: Vec<GitEntry> = [
+        git_entry("both.txt", .Unmerged, .Unmerged),
+        git_entry("c.txt", .Unmerged, .Unmerged),
+        git_entry("d.txt", .Unmerged, .Unmerged),
+    ]
+    assert s.entries == want
+}
+
+test "copies" {
+    let s = parse_status(git_raw([
+        "# branch.oid 875ca3fb2b256f7abfd2e788f15886f617af9588",
+        "# branch.head main",
+        "1 M. N... 100644 100644 100644 96cc558853a03c5d901661af837fceb7a81f58f6 d5ae00c7a8a2d3c8d58da60a56e62434a91ba71b a",
+        "2 C. N... 100644 100644 100644 96cc558853a03c5d901661af837fceb7a81f58f6 96cc558853a03c5d901661af837fceb7a81f58f6 C100 b c",
+        "a",
+    ]))?
+    assert s.entries.len() == 2
+    assert s.entries[1] == GitEntry { path: "b c", orig_path: .Some("a"), index: .Copied, worktree: .Unmodified }
+}
+
+test "a repository without commits" {
+    let s = parse_status(git_raw([
+        "# branch.oid (initial)",
+        "# branch.head main",
+        "1 A. N... 000000 100644 100644 0000000000000000000000000000000000000000 587be6b4c3f93f93c489c0111bba5596147a26cb a.txt",
+        "? new file.txt",
+    ]))?
+    assert s.branch == .Some("main")
+    assert s.commit == .None
+    assert s.entries == [git_entry("a.txt", .Added, .Unmodified), git_entry("new file.txt", .Unmodified, .Untracked)]
+}
+
+test "a detached HEAD" {
+    let s = parse_status(git_raw([
+        "# branch.oid b16e1fd5a2aa936cf63488e34fa4c50115c2d52c",
+        "# branch.head (detached)",
+    ]))?
+    assert s.branch == .None
+    assert s.commit == .Some("b16e1fd5a2aa936cf63488e34fa4c50115c2d52c")
+    assert s.entries.is_empty()
+}
+
+test "ahead of and behind the upstream" {
+    let s = parse_status(git_fixture_upstream())?
+    assert s.upstream == .Some("origin/main")
+    assert s.ahead == 2
+    assert s.behind == 1
+}
+
+test "an upstream that was deleted" {
+    let s = parse_status(git_raw([
+        "# branch.oid 1e49187ad718df419e2ccc00f9c01448b554917f",
+        "# branch.head main",
+        "# branch.upstream origin/main",
+    ]))?
+    assert s.upstream == .Some("origin/main")
+    assert s.ahead == 0
+    assert s.behind == 0
+}
+
+test "malformed output fails where the bad record starts" {
+    let head = "# branch.head main\0" // 19 bytes
+    assert git_bad_at(head) == .None
+    assert git_bad_at("$head# stash 3\0") == .None
+    assert git_bad_at("") == .Some(0)
+    assert git_bad_at("? a\0") == .Some(4)
+    let bad: Vec<str> = [
+        "\0", "x y\0", "? \0", "? a", "1 \0", "1 M\0", "1 M.\0", "1 é \0", "1 M. N... 1 2 3 a b\0", "1 M. N... 1 2 3 a b \0",
+        "1 X. N... 1 2 3 a b p\0", "1 M.  1 2 3 a b p\0", "2 R. N... 1 2 3 a b R100 p\0", "2 R. N... 1 2 3 a b R100 p\0\0",
+        "u UU N... 1 2 3 4 a b p\0", "# branch.ab 1\0", "# branch.ab +1\0", "# branch.ab 1 2\0",
+        "# branch.ab +99999999999999999999 -0\0",
+    ]
+    for b in bad { assert git_bad_at("$head$b") == .Some(19) }
+}
+
+// Damage never traps, and a cut inside a record is always noticed.
+// A fixed seed because tools/blood.mjs cannot run `(seed, mut random: std.Tape)` tests.
+test "damaged output never traps" {
+    let random = std.rand.seeded(1)
+    for _ in 0..500 {
+        let raw = match random.below(3) {
+            0 => git_fixture_work(),
+            1 => git_fixture_conflicted(),
+            _ => git_fixture_upstream(),
+        }
+        let bytes = std.bytes.of_str(raw)
+        let cut = random.below(bytes.len() + 1)
+        bytes.truncate(cut)
+        if cut > 0 && bytes[cut - 1] != 0 {
+            assert git_bad_at(std.text.from_utf8_lossy(bytes)) is .Some(_)
+        }
+        for _ in 0..random.below(4) {
+            if bytes.is_empty() { break }
+            let i = random.below(bytes.len())
+            // Mostly bytes that mean something to the parser.
+            let special: Vec<u8> = [0, ' ', '#', '1', '2', 'u', '?', '!', 'M', '+', '-', 0xc3]
+            bytes[i] = if random.below(4) == 0 { random.below(256).to_u8() } else { special[random.below(special.len())] }
+        }
+        let damaged = std.text.from_utf8_lossy(bytes)
+        try {
+            for e in parse_status(damaged)?.entries { assert !e.path.is_empty() }
+        } catch {
+            GitError.Malformed { at } => { assert at <= damaged.len() }
+            _ => { assert false }
+        }
+    }
+}
+
+test "git_status passes arguments and tells failures apart" {
+    provide { std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.set("LANG", "de_DE.UTF-8")
+        std.sys.Env.Test.set("LC_ALL", "de_DE.UTF-8")
+        assert git_status_given(.Code(0), git_fixture_upstream(), "")?.ahead == 2
+
+        // The messages are git 2.43.0's.
+        let r = try { let _ = git_status_given(.Code(128), "", "fatal: not a git repository (or any of the parent directories): .git\n")?; "ok" } catch { e => "$e" }
+        assert r == "${GitError.NotRepository}"
+        let r = try { let _ = git_status_given(.Code(128), "", "fatal: bad config line 6 in file .git/config\n")?; "ok" } catch { e => "$e" }
+        assert r == "${GitError.Failed { message: "fatal: bad config line 6 in file .git/config" }}"
+        let r = try { let _ = git_status_given(.Code(1), "", "")?; "ok" } catch { e => "$e" }
+        assert r == "${GitError.Failed { message: "git exited with code 1" }}"
+        let r = try { let _ = git_status_given(.Signal(9), "", "")?; "ok" } catch { e => "$e" }
+        assert r == "${GitError.Failed { message: "git did not exit normally" }}"
+    }
+}
+
+priv fn git_status_error(kind: std.sys.IoKind) -> str needs { std.sys.Process, std.sys.Env } {
+    provide { GitFakeError(kind) } {
+        try { let _ = git_status("/r")?; "ok" } catch { e => "$e" }
+    }
+}
+
+test "git_status when git cannot be started" {
+    provide { std.sys.Process.Test, std.sys.Env.Test } {
+        assert git_status_error(.NotFound) == "${GitError.GitMissing}"
+        assert git_status_error(.Denied).contains("could not run git")
+    }
+}

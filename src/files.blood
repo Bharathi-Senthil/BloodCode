@@ -1,0 +1,384 @@
+namespace bloodcode.files
+
+// The file tree and find-in-files. Both hold little: the tree keeps rows only for open
+// directories, and the search keeps one file's text at a time.
+
+/// Files larger than this are skipped by the search.
+const FILES_MAX_BYTES: u64 = 4194304
+/// A NUL byte this early marks a file as binary.
+const FILES_SNIFF_BYTES: u64 = 8192
+/// Longest `Hit.text`, in bytes.
+const FILES_CLIP_BYTES: u64 = 256
+
+/// `depth` is 0 for the entries of the root directory; the root itself has no row.
+@derive(Eq, Show)
+pub struct TreeRow { pub name: str, pub path: str, pub depth: u64, pub is_dir: bool, pub is_open: bool }
+
+pub struct Tree { rows: Vec<TreeRow> }
+
+/// `line` and `col` are 0-based and `col` counts bytes. `text` is the start of the line where the
+/// hit begins, so a hit far into a long line can lie outside it.
+@derive(Eq, Show)
+pub struct Hit { pub path: str, pub line: u64, pub col: u64, pub text: str }
+
+/// `truncated` means the search stopped at the limit, so there may be more hits.
+/// `skipped` counts files that were not searched; ignored directories are not counted.
+pub struct SearchResult { pub hits: Vec<Hit>, pub truncated: bool, pub skipped: u64 }
+
+/// `kind` is that of the target when `is_link`, and `Other` when the link is broken.
+priv struct FilesEntry { name: str, path: str, kind: std.sys.FileKind, is_link: bool }
+
+/// `bad_names` counts entries whose names are not UTF-8; they cannot be shown or opened.
+priv struct FilesListing { entries: Vec<FilesEntry>, bad_names: u64 }
+
+priv fn files_link_kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } {
+    // `Fs.stat` reports the link itself (seen in MemFs), so resolve the path first.
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind } catch { std.sys.IoError { .. } => .Other }
+}
+
+/// Directories first, then the rest, each in byte order of the name.
+priv fn files_order(a: FilesEntry, b: FilesEntry) -> std.Ordering {
+    let a_dir = a.kind is .Dir
+    let b_dir = b.kind is .Dir
+    if a_dir == b_dir { std.text.cmp(a.name, b.name) } else if a_dir { .Less } else { .Greater }
+}
+
+/// The sorted entries of `dir`, without `.git`; none if it cannot be read.
+priv fn files_list(dir: str) -> FilesListing needs { std.sys.Fs } {
+    let out: Vec<FilesEntry> = []
+    let listing = try { std.sys.Fs.list_lossless(dir)? } catch {
+        std.sys.IoError { .. } => { return FilesListing { entries: out, bad_names: 0 } }
+    }
+    for e in listing.entries {
+        if e.name == ".git" { continue }
+        let path = std.path.join(dir, e.name)
+        let is_link = e.kind is .Symlink
+        let kind = if is_link { files_link_kind(path) } else { e.kind }
+        out.push(FilesEntry { name: e.name.clone(), path, kind, is_link })
+    }
+    out.sort_by({ a, b => files_order(a, b) })
+    FilesListing { entries: out, bad_names: listing.invalid.len() }
+}
+
+priv fn files_rows(dir: str, depth: u64) -> Vec<TreeRow> needs { std.sys.Fs } {
+    let listing = files_list(dir)
+    [TreeRow { name: e.name.clone(), path: e.path.clone(), depth, is_dir: e.kind is .Dir, is_open: false }
+        for e in listing.entries]
+}
+
+pub fn Tree.open(root: str) -> Tree needs { std.sys.Fs } {
+    Tree { rows: files_rows(root, 0) }
+}
+
+pub fn Tree.row_count(t: Tree) -> u64 { t.rows.len() }
+
+/// At most `count` rows starting at `first`; fewer or none past the end.
+pub fn Tree.rows(t: Tree, first: u64, count: u64) -> Vec<TreeRow> {
+    let start = std.num.min(first, t.rows.len())
+    let end = start + std.num.min(count, t.rows.len() - start)
+    t.rows.slice(start, end)
+}
+
+/// Opens or closes the directory at `row`; does nothing for a file or a row that does not exist.
+/// A directory that cannot be read opens with no rows.
+pub fn Tree.toggle(mut t: Tree, row: u64) needs { std.sys.Fs } {
+    let len = t.rows.len()
+    if row >= len || !t.rows[row].is_dir { return }
+    let depth = t.rows[row].depth
+    let below = row + 1
+    if t.rows[row].is_open {
+        let end = below
+        while end < len && t.rows[end].depth > depth { end += 1 }
+        std.slice.rotate(mut t.rows, below, end, len)
+        t.rows.truncate(len - (end - below))
+        t.rows[row].is_open = false
+    } else {
+        let children = files_rows(t.rows[row].path, depth + 1)
+        let new_len = len + children.len()
+        t.rows.append_move(move children)
+        std.slice.rotate(mut t.rows, below, len, new_len)
+        t.rows[row].is_open = true
+    }
+}
+
+/// Finds the literal, case-sensitive `needle` in the files under `root`. Occurrences do not overlap.
+/// Symlinked files are searched; symlinked directories are not entered.
+pub fn find_in_files(root: str, needle: str, limit: u64) -> SearchResult needs { std.sys.Fs } {
+    let out = SearchResult { hits: [], truncated: false, skipped: 0 }
+    if needle.len() > 0 { files_search_dir(root, needle, limit, mut out) }
+    out
+}
+
+priv fn files_search_dir(dir: str, needle: str, limit: u64, mut out: SearchResult) needs { std.sys.Fs } {
+    let listing = files_list(dir)
+    out.skipped += listing.bad_names
+    for e in listing.entries {
+        if out.truncated { return }
+        if e.kind is .Dir {
+            if !e.is_link && e.name != "node_modules" && e.name != "target" {
+                files_search_dir(e.path, needle, limit, mut out)
+            }
+        } else if files_read_text(e.path) is .Some(text) {
+            files_scan(e.path, text, needle, limit, mut out)
+        } else {
+            out.skipped += 1
+        }
+    }
+}
+
+/// The text of a file worth searching: regular, small enough, not binary, valid UTF-8.
+priv fn files_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, FILES_MAX_BYTES)? } catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    let sniff = std.num.min(bytes.len(), FILES_SNIFF_BYTES)
+    if std.bytes.find_byte(bytes.view_of(), 0, sniff, 0) < sniff { return .None }
+    try { .Some(std.bytes.Bytes.into_str(move bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Appends the hits in one text, reading it once however long its lines are.
+priv fn files_scan(path: str, text: str, needle: str, limit: u64, mut out: SearchResult) {
+    let line: u64 = 0
+    let line_start: u64 = 0
+    let line_end = std.text.find_from(text, "\n", 0) ?? text.len()
+    let from: u64 = 0
+    while true {
+        if out.hits.len() >= limit {
+            out.truncated = true
+            return
+        }
+        let at = std.text.find_from(text, needle, from) ?? text.len()
+        if at == text.len() { return }
+        while line_end < at {
+            line += 1
+            line_start = line_end + 1
+            line_end = std.text.find_from(text, "\n", line_start) ?? text.len()
+        }
+        let clip = std.text.floor_char_boundary(text, std.num.min(line_end, line_start + FILES_CLIP_BYTES))
+        out.hits.push(Hit { path: path.clone(), line, col: at - line_start, text: text[line_start..clip].clone() })
+        from = at + needle.len()
+    }
+}
+
+priv fn files_test_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0 { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text(path, text)?
+}
+
+/// One word per row: indent by depth, name, then "/" for a directory and "+" when it is open.
+priv fn files_test_show(rows: Vec<TreeRow>) -> str {
+    let out: Vec<str> = []
+    for r in rows {
+        let dir = if r.is_dir { "/" } else { "" }
+        let open = if r.is_open { "+" } else { "" }
+        out.push("${std.text.repeat(">", r.depth)}${r.name}$dir$open")
+    }
+    std.text.join(out, " ")
+}
+
+/// Hits as "path:line:col", separated by spaces.
+priv fn files_test_hits(r: SearchResult) -> str {
+    std.text.join(["${h.path}:${h.line}:${h.col}" for h in r.hits], " ")
+}
+
+/// Every hit found one byte position at a time, as "line:col".
+priv fn files_test_naive(text: str, needle: str) -> Vec<str> {
+    let hay = std.bytes.of_str(text)
+    let pin = std.bytes.of_str(needle)
+    let out: Vec<str> = []
+    let line: u64 = 0
+    let col: u64 = 0
+    let free: u64 = 0
+    for i in 0..hay.len() {
+        let same = i >= free && i + pin.len() <= hay.len()
+        if same {
+            for j in 0..pin.len() {
+                if hay[i + j] != pin[j] { same = false }
+            }
+        }
+        if same {
+            out.push("$line:$col")
+            free = i + pin.len()
+        }
+        if hay[i] == 10 {
+            line += 1
+            col = 0
+        } else {
+            col += 1
+        }
+    }
+    out
+}
+
+priv fn files_test_text(mut random: std.rand.Rng, len: u64) -> str {
+    let out = ""
+    for _ in 0..len {
+        let letter = match random.below(5) { 0 => "\n", 1 => "é", 2 => "b", _ => "a" }
+        out.push(letter)
+    }
+    out
+}
+
+test "tree lists directories first, sorted, with hidden files but not .git" {
+    provide { std.sys.MemFs } {
+        for p in ["r/b.txt", "r/a.txt", "r/.env", "r/z/x", "r/m/x", "r/.git/HEAD", "r/B.txt"] { files_test_put(p, "")? }
+        let t = Tree.open("r")
+        assert files_test_show(t.rows(0, 99)) == "m/ z/ .env B.txt a.txt b.txt"
+        assert t.rows(0, 1)[0] == TreeRow { name: "m", path: "r/m", depth: 0, is_dir: true, is_open: false }
+    }
+}
+
+test "tree reads a directory only when it is opened and drops its rows when closed" {
+    provide { std.sys.MemFs } {
+        for p in ["r/a/one", "r/a/sub/deep", "r/b/two", "r/c"] { files_test_put(p, "")? }
+        let t = Tree.open("r")
+        assert t.row_count() == 3
+        files_test_put("r/a/late", "")?
+        t.toggle(0)
+        assert files_test_show(t.rows(0, 99)) == "a/+ >sub/ >late >one b/ c"
+        t.toggle(1)
+        assert files_test_show(t.rows(0, 99)) == "a/+ >sub/+ >>deep >late >one b/ c"
+        assert t.rows(2, 1)[0].path == "r/a/sub/deep"
+        files_test_put("r/a/later", "")?
+        assert t.row_count() == 7
+        t.toggle(0)
+        assert files_test_show(t.rows(0, 99)) == "a/ b/ c"
+        t.toggle(0)
+        assert files_test_show(t.rows(0, 99)) == "a/+ >sub/ >late >later >one b/ c"
+        t.toggle(5)
+        assert files_test_show(t.rows(5, 9)) == "b/+ >two c"
+    }
+}
+
+test "tree returns only the window asked for" {
+    provide { std.sys.MemFs } {
+        for p in ["r/a", "r/b", "r/c", "r/d"] { files_test_put(p, "")? }
+        let t = Tree.open("r")
+        assert files_test_show(t.rows(1, 2)) == "b c"
+        assert files_test_show(t.rows(3, 5)) == "d"
+        assert t.rows(4, 1).len() == 0
+        assert t.rows(99, 18446744073709551615).len() == 0
+        assert t.rows(1, 18446744073709551615).len() == 3
+    }
+}
+
+test "tree survives unreadable directories, files and missing rows" {
+    provide { std.sys.MemFs } {
+        assert Tree.open("absent").row_count() == 0
+        files_test_put("r/gone/x", "")?
+        files_test_put("r/f", "")?
+        let t = Tree.open("r")
+        std.sys.Fs.remove_tree("r/gone")?
+        t.toggle(0)
+        t.toggle(1)
+        t.toggle(2)
+        assert files_test_show(t.rows(0, 99)) == "gone/+ f"
+        t.toggle(0)
+        assert files_test_show(t.rows(0, 99)) == "gone/ f"
+    }
+}
+
+test "tree opens symlinked directories one level at a time" {
+    provide { std.sys.MemFs } {
+        files_test_put("r/f", "")?
+        std.sys.Fs.symlink(".", "r/loop")?
+        std.sys.Fs.symlink("nowhere", "r/broken")?
+        let t = Tree.open("r")
+        t.toggle(0)
+        t.toggle(1)
+        assert files_test_show(t.rows(0, 99)) == "loop/+ >loop/+ >>loop/ >>broken >>f >broken >f broken f"
+    }
+}
+
+test "search reports line, byte column and line text for every occurrence" {
+    provide { std.sys.MemFs } {
+        files_test_put("r/a.txt", "one\né cat cat\n\nCat\ncat")?
+        let r = find_in_files("r", "cat", 99)
+        assert files_test_hits(r) == "r/a.txt:1:3 r/a.txt:1:7 r/a.txt:4:0"
+        assert r.hits[1] == Hit { path: "r/a.txt", line: 1, col: 7, text: "é cat cat" }
+        assert !r.truncated && r.skipped == 0
+        assert files_test_hits(find_in_files("r", "t\n\nC", 99)) == "r/a.txt:1:9"
+        assert find_in_files("r", "dog", 99).hits.len() == 0
+        assert find_in_files("r", "", 99).hits.len() == 0
+        assert find_in_files("absent", "cat", 99).hits.len() == 0
+    }
+}
+
+test "search walks depth-first in tree order and ignores generated directories" {
+    provide { std.sys.MemFs } {
+        for p in ["r/b", "r/a", "r/z/f", "r/m/n/f", "r/m/a", "r/.git/f", "r/node_modules/f", "r/m/target/f", "r/.env"] {
+            files_test_put(p, "x")?
+        }
+        let r = find_in_files("r", "x", 99)
+        assert files_test_hits(r) == "r/m/n/f:0:0 r/m/a:0:0 r/z/f:0:0 r/.env:0:0 r/a:0:0 r/b:0:0"
+        assert r.skipped == 0
+    }
+}
+
+test "search skips and counts binary, non-UTF-8 and oversized files" {
+    provide { std.sys.MemFs } {
+        let bad = std.bytes.of_str("cat ?")
+        bad[4] = 255
+        std.sys.Fs.make_dir_all("r")?
+        std.sys.Fs.write("r/bad", bad)?
+        files_test_put("r/nul", "cat${std.text.repeat("x", FILES_SNIFF_BYTES - 4)}\0")?
+        files_test_put("r/late_nul", "cat${std.text.repeat("x", FILES_SNIFF_BYTES - 3)}\0")?
+        files_test_put("r/huge", "cat${std.text.repeat("x", FILES_MAX_BYTES - 2)}")?
+        let r = find_in_files("r", "cat", 99)
+        assert files_test_hits(r) == "r/late_nul:0:0"
+        assert r.skipped == 3
+    }
+}
+
+test "search does not follow symlinked directories" {
+    provide { std.sys.MemFs } {
+        files_test_put("r/a/f", "x")?
+        std.sys.Fs.symlink("..", "r/a/up")?
+        std.sys.Fs.symlink("a", "r/twin")?
+        std.sys.Fs.symlink("a/f", "r/file")?
+        std.sys.Fs.symlink("nowhere", "r/broken")?
+        let r = find_in_files("r", "x", 99)
+        assert files_test_hits(r) == "r/a/f:0:0 r/file:0:0"
+        assert r.skipped == 1
+    }
+}
+
+test "search stops at the limit" {
+    provide { std.sys.MemFs } {
+        for p in ["r/a", "r/b", "r/c"] { files_test_put(p, "xx")? }
+        let r = find_in_files("r", "x", 3)
+        assert files_test_hits(r) == "r/a:0:0 r/a:0:1 r/b:0:0"
+        assert r.truncated
+        assert !find_in_files("r", "x", 7).truncated
+        assert find_in_files("r", "x", 0).truncated
+        assert !find_in_files("r", "", 0).truncated
+    }
+}
+
+test "search clips long lines on a character boundary" {
+    provide { std.sys.MemFs } {
+        files_test_put("r/min.js", "x${std.text.repeat("é", 500)}")?
+        let r = find_in_files("r", "é", 400)
+        assert r.hits.len() == 400
+        assert r.hits[399].col == 799
+        assert r.hits[399].text == "x${std.text.repeat("é", 127)}"
+    }
+}
+
+// A fixed seed instead of a `(seed, mut random)` test: tools/blood.mjs cannot run those.
+test "search agrees with a naive scan" {
+    let random = std.rand.seeded(1)
+    let total: u64 = 0
+    for _ in 0..300 {
+        let len = random.below(40)
+        let text = files_test_text(mut random, len)
+        let pin_len = 1 + random.below(3)
+        let needle = files_test_text(mut random, pin_len)
+        let out = SearchResult { hits: [], truncated: false, skipped: 0 }
+        files_scan("f", text, needle, 1000, mut out)
+        assert ["${h.line}:${h.col}" for h in out.hits] == files_test_naive(text, needle)
+        total += out.hits.len()
+    }
+    assert total > 300
+}

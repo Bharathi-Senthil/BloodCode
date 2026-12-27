@@ -1,0 +1,7 @@
+{
+  "name": "bloodcode-tools",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test" },
+  "dependencies": { "@sigmasd/blood-wasm": "0.0.25" }
+}

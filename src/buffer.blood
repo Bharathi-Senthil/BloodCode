@@ -1,0 +1,501 @@
+namespace bloodcode.buffer
+
+// Text storage: a piece table kept in a balanced tree.
+//
+// The loaded text is never copied or changed. Inserted text goes to the end of a second text,
+// `added`. The document is a sequence of pieces, each a byte range of one of the two, in a treap
+// whose nodes also hold the bytes and newlines below them. So edits and lookups are O(log pieces)
+// expected, plus a scan of at most a few 16 KB blocks to place newlines inside a piece.
+//
+// Memory:
+//   per MB loaded  1 MB of text + 512 bytes of newline counts (8 bytes per 16 KB; no per-line data)
+//   per edit       the inserted bytes, plus at most 2 pieces of 56 bytes; typing on at the end of
+//                  the last insert grows its piece and adds none. Deleting gives pieces back for
+//                  reuse, but inserted bytes stay until the Buffer is dropped.
+//   (Vec and str grow by reallocating, so `added` and the pieces have the usual spare capacity.)
+//
+// Out-of-range arguments never trap. Offsets past the end mean the end, offsets inside a UTF-8
+// character mean its first byte, an empty or reversed range is empty, a line past the last one is
+// "" and starts at the end of the text.
+
+/// A text that only grows. `marks[i]` is the number of newlines in its first `i * block` bytes.
+priv struct BufText { text: str, marks: Vec<u64>, block: u64 }
+
+/// `text[start..start + len]` of `added` or of the loaded text, and its subtree. Piece 0 is "none".
+@derive(Copy)
+priv struct BufPiece {
+    start: u64,
+    len: u64,
+    lines: u64,
+    all_len: u64,
+    all_lines: u64,
+    left: u32,
+    right: u32,
+    added: bool,
+}
+
+pub struct Buffer {
+    priv loaded: BufText,
+    priv added: BufText,
+    priv pieces: Vec<BufPiece>,
+    priv root: u32,
+    /// Roots of deleted subtrees, whose pieces are reused.
+    priv free: Vec<u32>,
+}
+
+pub fn Buffer.from_text(move text: str) -> Buffer {
+    buf_open(move text, 16384)
+}
+
+pub fn Buffer.len(b: Buffer) -> u64 {
+    b.pieces[b.root].all_len
+}
+
+/// One more than the number of newlines.
+pub fn Buffer.line_count(b: Buffer) -> u64 {
+    b.pieces[b.root].all_lines + 1
+}
+
+/// Line `n` without its "\n". A "\r" before it is kept.
+pub fn Buffer.line(b: Buffer, n: u64) -> str {
+    let count = b.line_count()
+    if n >= count { return "" }
+    let end = if n + 1 < count { b.line_start(n + 1) - 1 } else { b.len() }
+    b.slice(b.line_start(n), end)
+}
+
+/// Offset of the first byte of line `n`.
+pub fn Buffer.line_start(b: Buffer, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if n >= b.line_count() { return b.len() }
+    let nth = n - 1 // the newline to find, counted from 0 in the subtree of `t`
+    let before = 0u64
+    let t = b.root
+    loop {
+        let p = b.pieces[t]
+        let left = b.pieces[p.left]
+        if nth < left.all_lines {
+            t = p.left
+        } else if nth < left.all_lines + p.lines {
+            let text = buf_text(b, p.added)
+            let at = text.newline(text.lines_before(p.start) + nth - left.all_lines)
+            return before + left.all_len + at - p.start + 1
+        } else {
+            nth -= left.all_lines + p.lines
+            before += left.all_len + p.len
+            t = p.right
+        }
+    }
+}
+
+/// The line that holds `offset`. A newline belongs to the line it ends.
+pub fn Buffer.line_at(b: Buffer, offset: u64) -> u64 {
+    if offset >= b.len() { return b.line_count() - 1 }
+    let line = 0u64
+    let rest = offset // relative to the start of `t`
+    let t = b.root
+    loop {
+        let p = b.pieces[t]
+        let left = b.pieces[p.left]
+        if rest < left.all_len {
+            t = p.left
+        } else if rest < left.all_len + p.len {
+            let text = buf_text(b, p.added)
+            let at = p.start + rest - left.all_len
+            return line + left.all_lines + text.lines_before(at) - text.lines_before(p.start)
+        } else {
+            rest -= left.all_len + p.len
+            line += left.all_lines + p.lines
+            t = p.right
+        }
+    }
+}
+
+pub fn Buffer.slice(b: Buffer, start: u64, end: u64) -> str {
+    let out = ""
+    let from = buf_floor(b, start)
+    let to = buf_floor(b, end)
+    if from < to {
+        out.reserve(to - from)
+        buf_collect(b, b.root, from, to, mut out)
+    }
+    out
+}
+
+pub fn Buffer.insert(mut b: Buffer, at: u64, text: str) {
+    if text.len() == 0 { return }
+    let pos = buf_floor(b, at)
+    let start = b.added.text.len()
+    let lines = std.bytes.count_byte(text, '\n')
+    b.added.push(text)
+    if buf_extend(mut b, b.root, pos, start, text.len(), lines) { return }
+    let piece = buf_piece(mut b, true, start, text.len(), lines)
+    let (l, r) = buf_split(mut b, b.root, pos)
+    let head = buf_merge(mut b, l, piece)
+    b.root = buf_merge(mut b, head, r)
+}
+
+pub fn Buffer.delete(mut b: Buffer, start: u64, end: u64) {
+    let from = buf_floor(b, start)
+    let to = buf_floor(b, end)
+    if from >= to { return }
+    let (head, tail) = buf_split(mut b, b.root, to)
+    let (keep, gone) = buf_split(mut b, head, from)
+    b.free.push(gone)
+    b.root = buf_merge(mut b, keep, tail)
+}
+
+/// `block` is the number of bytes per newline count. Tests use small ones.
+priv fn buf_open(move text: str, block: u64) -> Buffer {
+    let none = BufPiece {
+        start: 0, len: 0, lines: 0, all_len: 0, all_lines: 0, left: 0, right: 0, added: false,
+    }
+    let b = Buffer {
+        loaded: BufText { text: move text, marks: [0], block },
+        added: BufText { text: "", marks: [0], block },
+        pieces: [none],
+        root: 0,
+        free: [],
+    }
+    b.loaded.mark()
+    let len = b.loaded.text.len()
+    let lines = b.loaded.lines_before(len)
+    if len > 0 { b.root = buf_piece(mut b, false, 0, len, lines) }
+    b
+}
+
+priv fn BufText.push(mut t: BufText, more: str) {
+    t.text.push(more)
+    t.mark()
+}
+
+/// Counts the newlines of the blocks completed since the last call.
+priv fn BufText.mark(mut t: BufText) {
+    let end = t.marks.len() * t.block
+    while end <= t.text.len() {
+        t.marks.push(t.lines_before(end - 1) + buf_count(t.text, end - 1, end))
+        end += t.block
+    }
+}
+
+/// Newlines in the first `at` bytes.
+priv fn BufText.lines_before(t: BufText, at: u64) -> u64 {
+    let i = at / t.block
+    t.marks[i] + buf_count(t.text, i * t.block, at)
+}
+
+/// Offset of newline `nth`, counted from 0. It must exist.
+priv fn BufText.newline(t: BufText, nth: u64) -> u64 {
+    // The last block with at most `nth` newlines before it.
+    let lo = 0u64
+    let hi = t.marks.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if t.marks[mid] <= nth { lo = mid } else { hi = mid }
+    }
+    let at = std.bytes.find_byte(t.text, lo * t.block, t.text.len(), '\n')
+    for _ in t.marks[lo]..nth {
+        at = std.bytes.find_byte(t.text, at + 1, t.text.len(), '\n')
+    }
+    at
+}
+
+/// Works on bytes: slicing a `str` inside a character traps.
+priv fn buf_count(bytes: [u8], start: u64, end: u64) -> u64 {
+    std.bytes.count_byte(bytes[start..end], '\n')
+}
+
+priv fn buf_text(b: Buffer, added: bool) -> view BufText {
+    if added { b.added } else { b.loaded }
+}
+
+/// `at`, moved back to the end of the text or the start of a character.
+priv fn buf_floor(b: Buffer, at: u64) -> u64 {
+    if at >= b.len() { return b.len() }
+    let before = 0u64
+    let t = b.root
+    loop {
+        let p = b.pieces[t]
+        let mid = before + b.pieces[p.left].all_len
+        if at < mid {
+            t = p.left
+        } else if at < mid + p.len {
+            // A piece starts at a character, so this cannot leave it.
+            let text = buf_text(b, p.added)
+            return mid + text.text.floor_char_boundary(p.start + at - mid) - p.start
+        } else {
+            before = mid + p.len
+            t = p.right
+        }
+    }
+}
+
+/// Appends bytes `start..end` of subtree `t` to `out`.
+priv fn buf_collect(b: Buffer, t: u32, start: u64, end: u64, mut out: str) {
+    let p = b.pieces[t]
+    let mid = b.pieces[p.left].all_len
+    let after = mid + p.len
+    if start < mid { buf_collect(b, p.left, start, std.num.min(end, mid), mut out) }
+    let from = std.num.max(start, mid)
+    let to = std.num.min(end, after)
+    if from < to {
+        out.push(buf_text(b, p.added).text[p.start + from - mid..p.start + to - mid])
+    }
+    if end > after { buf_collect(b, p.right, std.num.max(start, after) - after, end - after, mut out) }
+}
+
+priv fn buf_piece(mut b: Buffer, added: bool, start: u64, len: u64, lines: u64) -> u32 {
+    let piece = BufPiece { start, len, lines, all_len: len, all_lines: lines, left: 0, right: 0, added }
+    if b.free.len() == 0 {
+        b.pieces.push(piece)
+        return (b.pieces.len() - 1).to_u32()
+    }
+    let t = b.free[b.free.len() - 1]
+    b.free.truncate(b.free.len() - 1)
+    let old = b.pieces[t]
+    if old.left != 0 { b.free.push(old.left) }
+    if old.right != 0 { b.free.push(old.right) }
+    b.pieces[t] = piece
+    t
+}
+
+/// Recomputes the totals of `t` after a change to it or its children.
+priv fn buf_total(mut b: Buffer, t: u32) {
+    let p = b.pieces[t]
+    let l = b.pieces[p.left]
+    let r = b.pieces[p.right]
+    b.pieces[t].all_len = l.all_len + p.len + r.all_len
+    b.pieces[t].all_lines = l.all_lines + p.lines + r.all_lines
+}
+
+/// Grows the piece that ends at `at` if the bytes just added at `start` follow its own.
+priv fn buf_extend(mut b: Buffer, t: u32, at: u64, start: u64, len: u64, lines: u64) -> bool {
+    if t == 0 { return false }
+    let p = b.pieces[t]
+    let mid = b.pieces[p.left].all_len
+    let after = mid + p.len
+    let grown = if at <= mid {
+        buf_extend(mut b, p.left, at, start, len, lines)
+    } else if at > after {
+        buf_extend(mut b, p.right, at - after, start, len, lines)
+    } else {
+        at == after && p.added && p.start + p.len == start
+    }
+    if grown {
+        if at == after {
+            b.pieces[t].len += len
+            b.pieces[t].lines += lines
+        }
+        buf_total(mut b, t)
+    }
+    grown
+}
+
+/// Cuts subtree `t` into its first `at` bytes and the rest.
+priv fn buf_split(mut b: Buffer, t: u32, at: u64) -> (u32, u32) {
+    if t == 0 { return (0, 0) }
+    let p = b.pieces[t]
+    let mid = b.pieces[p.left].all_len
+    if at <= mid {
+        let (l, r) = buf_split(mut b, p.left, at)
+        b.pieces[t].left = r
+        buf_total(mut b, t)
+        (l, t)
+    } else if at >= mid + p.len {
+        let (l, r) = buf_split(mut b, p.right, at - mid - p.len)
+        b.pieces[t].right = l
+        buf_total(mut b, t)
+        (t, r)
+    } else {
+        let len = at - mid
+        let text = buf_text(b, p.added)
+        let lines = text.lines_before(p.start + len) - text.lines_before(p.start)
+        let rest = buf_piece(mut b, p.added, p.start + len, p.len - len, p.lines - lines)
+        b.pieces[t].len = len
+        b.pieces[t].lines = lines
+        b.pieces[t].right = 0
+        buf_total(mut b, t)
+        (t, buf_merge(mut b, rest, p.right))
+    }
+}
+
+/// Joins two subtrees, `l` first. The parent is the one with the higher priority; a hash of the
+/// piece's index serves as its random priority, so it need not be stored.
+priv fn buf_merge(mut b: Buffer, l: u32, r: u32) -> u32 {
+    if l == 0 { return r }
+    if r == 0 { return l }
+    if std.rand.splitmix_mix(l.to_u64()) > std.rand.splitmix_mix(r.to_u64()) {
+        let right = buf_merge(mut b, b.pieces[l].right, r)
+        b.pieces[l].right = right
+        buf_total(mut b, l)
+        l
+    } else {
+        let left = buf_merge(mut b, l, b.pieces[r].left)
+        b.pieces[r].left = left
+        buf_total(mut b, r)
+        r
+    }
+}
+
+/// Test helper: does every query on `b` agree with `model`, the same text in one `str`?
+priv fn buf_agrees(b: Buffer, model: str) -> bool {
+    let len = model.len()
+    if b.len() != len || b.slice(0, len) != model { return false }
+    let starts: Vec<u64> = [0]
+    for at in 0..=len + 1 {
+        if b.line_at(at) != starts.len() - 1 { return false }
+        if at < len && model.byte(at) == '\n' { starts.push(at + 1) }
+    }
+    if b.line_count() != starts.len() { return false }
+    for n in 0..starts.len() {
+        let end = if n + 1 < starts.len() { starts[n + 1] - 1 } else { len }
+        if b.line_start(n) != starts[n] || b.line(n) != model[starts[n]..end] { return false }
+    }
+    b.line_start(starts.len()) == len && b.line(starts.len()) == ""
+}
+
+test "a buffer holds, finds and edits text" {
+    let b = Buffer.from_text("one\ntwo\n")
+    assert b.len() == 8
+    assert b.line_count() == 3
+    assert b.line(1) == "two"
+    assert b.line(2) == ""
+    assert b.line_start(1) == 4
+    assert b.line_at(3) == 0
+    assert b.line_at(4) == 1
+    assert b.slice(2, 5) == "e\nt"
+    b.insert(4, "new\n")
+    assert buf_agrees(b, "one\nnew\ntwo\n")
+    b.delete(0, 4)
+    assert buf_agrees(b, "new\ntwo\n")
+}
+
+test "empty text and a missing last newline" {
+    assert buf_agrees(Buffer.from_text(""), "")
+    assert Buffer.from_text("").line_count() == 1
+    assert Buffer.from_text("a").line_count() == 1
+    assert Buffer.from_text("a\n").line_count() == 2
+    assert buf_agrees(Buffer.from_text("a\nb"), "a\nb")
+    assert buf_agrees(Buffer.from_text("\n\n"), "\n\n")
+}
+
+test "inserting at both ends, deleting across pieces, deleting everything" {
+    let b = Buffer.from_text("")
+    b.insert(0, "c\n")
+    b.insert(0, "a\nb")
+    b.insert(5, "d")
+    assert buf_agrees(b, "a\nbc\nd")
+    b.delete(1, 5)
+    assert buf_agrees(b, "ad")
+    b.delete(0, 2)
+    assert buf_agrees(b, "")
+    b.insert(0, "again\n")
+    assert buf_agrees(b, "again\n")
+}
+
+test "arguments out of range are clamped" {
+    let b = Buffer.from_text("ab\ncd")
+    let max = 18446744073709551615u64
+    assert b.slice(3, max) == "cd"
+    assert b.line(max) == ""
+    assert b.line_start(max) == 5
+    assert b.line_at(max) == 1
+    assert b.slice(4, 2) == ""
+    assert b.slice(99, 100) == ""
+    assert b.line(7) == ""
+    assert b.line_start(7) == 5
+    assert b.line_at(99) == 1
+    b.insert(99, "!")
+    b.delete(4, 2)
+    b.delete(99, 100)
+    b.insert(1, "")
+    assert buf_agrees(b, "ab\ncd!")
+    b.delete(5, max)
+    assert buf_agrees(b, "ab\ncd")
+}
+
+test "an offset inside a character means its start" {
+    let b = Buffer.from_text("aé\n日x")
+    assert b.slice(0, 2) == "a"
+    assert b.slice(2, 6) == "é\n"
+    b.insert(5, "😀")
+    assert buf_agrees(b, "aé\n😀日x")
+    b.delete(6, 10)
+    assert buf_agrees(b, "aé\n日x")
+}
+
+test "newline counts are right at block boundaries" {
+    let text = "a\n\nbé\n\n\nc日\n"
+    for block in 1..=17u64 {
+        assert buf_agrees(buf_open(text.clone(), block), text)
+        // The same text in `added`, which counts its blocks as it grows.
+        let b = buf_open("", block)
+        for part in ["a\n", "\nb", "é", "\n\n\nc日", "\n"] { b.insert(b.len(), part) }
+        assert buf_agrees(b, text)
+    }
+}
+
+test "typing on extends one piece, and deleted pieces are reused" {
+    let b = Buffer.from_text("ab")
+    for _ in 0..50 { b.insert(b.len() - 1, "x") }
+    // none, "a", "b", "xxx..."
+    assert b.pieces.len() == 4
+    assert b.len() == 52
+    for _ in 0..50 {
+        b.insert(1, "y")
+        b.delete(1, 2)
+    }
+    assert b.pieces.len() <= 6
+}
+
+test "the tree stays shallow" {
+    let b = Buffer.from_text("")
+    for _ in 0..1000 { b.insert(0, "z") }
+    assert b.pieces.len() == 1001
+    let deepest = 0u64
+    let todo: Vec<(u32, u64)> = [(b.root, 1)]
+    while todo.len() > 0 {
+        let (t, depth) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if t != 0 {
+            deepest = std.num.max(deepest, depth)
+            todo.push((b.pieces[t].left, depth + 1))
+            todo.push((b.pieces[t].right, depth + 1))
+        }
+    }
+    assert deepest < 40
+}
+
+// Seeds are drawn from `std.rand`: the WebAssembly compiler does not run tests that take a Tape.
+test "random edits agree with a plain string" {
+    let parts = ["a", "b", "\n", "\n\n", "é", "日\n", "😀", "word", "x\ny\nz", "\r\n"]
+    for seed in 0..40u64 {
+        let r = std.rand.seeded(seed)
+        let model = ""
+        for _ in 0..r.below(12) { model.push(parts[r.below(parts.len())]) }
+        let b = buf_open(model.clone(), 1 + r.below(9))
+        let cursor = 0u64
+        for _ in 0..50 {
+            // Offsets may be inside a character or past the end.
+            let at = if r.below(3) == 0 { cursor } else { r.below(model.len() + 3) }
+            let from = model.floor_char_boundary(at)
+            if r.below(5) < 3 {
+                let text = parts[r.below(parts.len())]
+                b.insert(at, text)
+                model = "${model[0..from]}$text${model[from..]}"
+                cursor = from + text.len()
+            } else {
+                let end = at + r.below(12)
+                let to = model.floor_char_boundary(end)
+                b.delete(at, end)
+                model = "${model[0..from]}${model[to..]}"
+                cursor = from
+            }
+            assert buf_agrees(b, model)
+            let end = r.below(model.len() + 3)
+            let to = model.floor_char_boundary(end)
+            let start = model.floor_char_boundary(at)
+            assert b.slice(at, end) == if start < to { model[start..to].clone() } else { "" }
+        }
+    }
+}

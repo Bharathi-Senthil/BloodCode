@@ -1,0 +1,11 @@
+{
+  "vscode": {
+    "cmd": ["$VSCODE_DIR/code", "--no-sandbox", "--user-data-dir={profile}/data", "--extensions-dir={profile}/ext",
+            "--disable-workspace-trust", "--skip-welcome", "--skip-release-notes", "--disable-updates", "--disable-telemetry"],
+    "install": ["$VSCODE_DIR"]
+  },
+  "bloodcode": {
+    "cmd": ["$BLOODCODE_BIN"],
+    "install": ["$BLOODCODE_BIN"]
+  }
+}

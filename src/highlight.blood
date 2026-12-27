@@ -1,0 +1,615 @@
+namespace bloodcode.highlight
+
+// Syntax highlighting, one line at a time. `highlight_line` takes the state the previous line
+// ended in and returns the state this line ends in, so the editor keeps one small `LexState`
+// per line and can stop re-highlighting as soon as a state comes out unchanged.
+//
+// This is a lexer, not a parser. Known approximations:
+//   * TypeScript: `/` starts a regex when no value precedes it and it closes on the same line.
+//     An apostrophe in JSX text colours the rest of that line as a string.
+//   * Python: an f-string is one String, so its `{...}` is not highlighted as code.
+//   * Holes (`${...}`) nest eight deep; a deeper `${` is coloured as string text.
+
+@derive(Copy, Eq, Show)
+pub enum Lang { Plain, TypeScript, Python, Rust, Blood }
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind { Text, Keyword, Type, String, Number, Comment, Function, Operator }
+
+/// Bytes `start..end` of a line. Bytes in no span are plain text.
+@derive(Copy, Eq, Show)
+pub struct Span { start: u64, end: u64, kind: TokenKind }
+
+@derive(Copy, Eq, Show)
+pub enum LexMode {
+    Code,
+    Comment { depth: u32 },
+    /// Inside a string closed by `run` (1 or 3) copies of `quote`.
+    Quote { quote: u8, run: u8 },
+    /// Inside a raw string closed by `"` and `hashes` copies of `#`.
+    Raw { hashes: u64 },
+}
+
+/// `holes` is a stack of the open `${`, one byte each, innermost lowest: seven bits count the
+/// open braces, the hole's own included, and the top bit is set if a `"""` string surrounds it.
+@derive(Copy, Eq, Show)
+pub struct LexState { mode: LexMode, holes: u64 }
+
+pub struct LineSpans { spans: Vec<Span>, state: LexState }
+
+/// The state before the first line of a file.
+pub fn LexState.start() -> LexState {
+    LexState { mode: .Code, holes: 0 }
+}
+
+pub fn lang_for_path(path: str) -> Lang {
+    let dot = path.rfind(".") ?? 0
+    match path[dot..] {
+        ".ts" | ".tsx" | ".js" | ".jsx" | ".mjs" | ".cjs" | ".mts" | ".cts" => .TypeScript,
+        ".py" | ".pyi" => .Python,
+        ".rs" => .Rust,
+        ".blood" => .Blood,
+        _ => .Plain,
+    }
+}
+
+/// Highlights one line, given without its "\n". A trailing "\r" is ignored.
+pub fn highlight_line(lang: Lang, state: LexState, line: str) -> LineSpans {
+    let len = line.len()
+    let end = if len > 0 && line.byte(len - 1) == '\r' { len - 1 } else { len }
+    let x = HlLexer { lang: lang, state: state, spans: [], start: 0, pos: 0, end: end, after_value: false, naming: false }
+    if lang != .Plain {
+        match state.mode {
+            .Code => (),
+            .Comment { depth } => hl_comment(mut x, line, depth),
+            .Quote { quote, run } => hl_quote(mut x, line, quote, run),
+            .Raw { hashes } => hl_raw(mut x, line, hashes),
+        }
+        while x.pos < x.end { hl_code(mut x, line) }
+    }
+    LineSpans { state: x.state, spans: x.spans }
+}
+
+priv struct HlLexer {
+    lang: Lang,
+    state: LexState,
+    spans: Vec<Span>,
+    /// Start of the token being read.
+    start: u64,
+    pos: u64,
+    end: u64,
+    /// The last token was a value, so a `/` divides.
+    after_value: bool,
+    /// The last word was `fn`, `def` or `function`, so the next one is a function's name.
+    naming: bool,
+}
+
+priv fn hl_emit(mut x: HlLexer, kind: TokenKind) {
+    if x.start < x.pos { x.spans.push(Span { start: x.start, end: x.pos, kind: kind }) }
+    x.start = x.pos
+}
+
+/// Byte `i` of the line, or 0 past its end.
+priv fn hl_at(line: str, i: u64) -> u8 {
+    if i < line.len() { line.byte(i) } else { 0 }
+}
+
+// ---- What differs between languages ----
+
+/// Quotes that may be tripled.
+priv fn hl_triples(lang: Lang, quote: u8) -> bool {
+    lang == .Python || lang == .Blood && quote == '"'
+}
+
+/// Strings that contain `${...}`.
+priv fn hl_has_holes(lang: Lang, quote: u8) -> bool {
+    lang == .TypeScript && quote == '`' || lang == .Blood && quote == '"'
+}
+
+/// Single-quote-mark strings that may contain a newline.
+priv fn hl_multiline(lang: Lang, quote: u8) -> bool {
+    hl_has_holes(lang, quote) || lang == .Rust && quote == '"'
+}
+
+/// Words that open a string when a quote follows directly, as in `rb"..."`.
+priv fn hl_is_prefix(lang: Lang, word: str) -> bool {
+    match lang {
+        .Python => word.len() <= 2 && word.lower().trim_matches("rbuft").is_empty(),
+        .Rust => match word { "r" | "b" | "c" | "br" | "cr" => true, _ => false },
+        .Blood => match word { "r" | "b" => true, _ => false },
+        _ => false,
+    }
+}
+
+priv fn hl_is_keyword(lang: Lang, word: str) -> bool {
+    match lang {
+        .TypeScript => match word {
+            "async" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default"
+            | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally" | "for" | "function"
+            | "if" | "implements" | "import" | "in" | "instanceof" | "interface" | "let" | "new" | "null" | "private"
+            | "protected" | "public" | "return" | "static" | "super" | "switch" | "this" | "throw" | "true" | "try"
+            | "typeof" | "undefined" | "var" | "void" | "while" | "with" | "yield" => true,
+            _ => false,
+        },
+        .Python => match word {
+            "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break" | "class" | "continue"
+            | "def" | "del" | "elif" | "else" | "except" | "finally" | "for" | "from" | "global" | "if" | "import"
+            | "in" | "is" | "lambda" | "nonlocal" | "not" | "or" | "pass" | "raise" | "return" | "self" | "try"
+            | "while" | "with" | "yield" => true,
+            _ => false,
+        },
+        .Rust => match word {
+            "Self" | "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else" | "enum"
+            | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move"
+            | "mut" | "pub" | "ref" | "return" | "self" | "static" | "struct" | "super" | "trait" | "true" | "type"
+            | "unsafe" | "use" | "where" | "while" => true,
+            _ => false,
+        },
+        .Blood => match word {
+            "Self" | "break" | "const" | "continue" | "else" | "ensures" | "enum" | "false" | "fn" | "for" | "if"
+            | "let" | "loop" | "match" | "move" | "mut" | "namespace" | "priv" | "requires" | "return" | "self"
+            | "struct" | "test" | "true" | "while" => true,
+            _ => false,
+        },
+        .Plain => false,
+    }
+}
+
+/// Keywords that are also ordinary names; `hl_opens_operand` tells the two apart.
+priv fn hl_is_soft_keyword(lang: Lang, word: str) -> bool {
+    match lang {
+        .TypeScript => match word {
+            "abstract" | "as" | "asserts" | "declare" | "from" | "get" | "infer" | "is" | "keyof" | "namespace" | "of"
+            | "override" | "readonly" | "satisfies" | "set" | "type" => true,
+            _ => false,
+        },
+        .Python => match word { "case" | "match" | "type" => true, _ => false },
+        .Rust => word == "union",
+        .Blood => match word {
+            "all" | "assert" | "catch" | "defer" | "errdefer" | "fail" | "fails" | "fork" | "in" | "is" | "layer"
+            | "needs" | "provide" | "pub" | "race" | "race_ok" | "scope" | "service" | "trait" | "try" | "type"
+            | "view" | "where" | "with_timeout" => true,
+            _ => false,
+        },
+        .Plain => false,
+    }
+}
+
+priv fn hl_is_type(lang: Lang, word: str) -> bool {
+    let sized = lang == .Rust || lang == .Blood
+    let builtin = match word {
+        "bool" | "str" => sized || lang == .Python,
+        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => sized,
+        "u128" | "i128" | "usize" | "isize" | "char" => lang == .Rust,
+        "bytes" | "dict" | "float" | "int" | "list" | "set" | "tuple" => lang == .Python,
+        "object" => lang == .Python || lang == .TypeScript,
+        "any" | "bigint" | "boolean" | "never" | "number" | "string" | "symbol" | "unknown" => lang == .TypeScript,
+        _ => false,
+    }
+    // `Vec` and `T` are types; `MAX_LEN` is a constant.
+    builtin || hl_is_upper(word.byte(0)) && (word.len() == 1 || hl_has_lower(word))
+}
+
+// ---- Bytes ----
+
+priv fn hl_is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+priv fn hl_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Bytes of non-ASCII characters count as letters, so a word never ends inside a character.
+priv fn hl_is_word_start(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || hl_is_upper(c) || c == '_' || c >= 128
+}
+
+priv fn hl_is_word(c: u8) -> bool { hl_is_word_start(c) || hl_is_digit(c) }
+
+priv fn hl_is_operator(c: u8) -> bool {
+    match c {
+        '+' | '-' | '*' | '/' | '%' | '=' | '<' | '>' | '!' | '&' | '|' | '^' | '~' | '?' | '@' => true,
+        _ => false,
+    }
+}
+
+priv fn hl_has_lower(word: str) -> bool {
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c >= 'a' && c <= 'z' { return true }
+    }
+    false
+}
+
+// ---- Tokens. Each function moves `pos` forward, or finds it at the end of the line. ----
+
+priv fn hl_code(mut x: HlLexer, line: str) {
+    let c = line.byte(x.pos)
+    let next = hl_at(line, x.pos + 1)
+    x.start = x.pos
+    if hl_is_word_start(c) || c == '$' && x.lang == .TypeScript {
+        hl_word(mut x, line)
+    } else if hl_is_digit(c) {
+        hl_number(mut x, line)
+    } else if c == '#' && x.lang == .Python || c == '/' && next == '/' && x.lang != .Python {
+        x.pos = x.end
+        hl_emit(mut x, .Comment)
+    } else if c == '/' && next == '*' && (x.lang == .TypeScript || x.lang == .Rust) {
+        x.pos += 2
+        hl_comment(mut x, line, 1)
+    } else if c == '\'' && x.lang == .Rust {
+        hl_tick(mut x, line)
+    } else if c == '"' || c == '\'' || c == '`' && x.lang == .TypeScript {
+        hl_open_quote(mut x, line)
+    } else if c == '}' && x.state.holes & 127 == 1 {
+        let run: u8 = if x.state.holes & 128 != 0 { 3 } else { 1 }
+        x.state.holes = x.state.holes >> 8
+        x.pos += 1
+        hl_emit(mut x, .Operator)
+        hl_quote(mut x, line, if x.lang == .Blood { '"' } else { '`' }, run)
+    } else if c == '/' && x.lang == .TypeScript && !x.after_value && hl_regex_end(x, line) > 0 {
+        x.pos = hl_regex_end(x, line)
+        hl_emit(mut x, .String)
+        x.after_value = true
+    } else if hl_is_operator(c) {
+        // A later `/` may start a comment or a regex, so it starts its own token.
+        x.pos += 1
+        while x.pos < x.end && line.byte(x.pos) != '/' && hl_is_operator(line.byte(x.pos)) { x.pos += 1 }
+        hl_emit(mut x, .Operator)
+        x.after_value = false
+    } else {
+        x.pos += 1
+        let open = x.state.holes & 127
+        if c == '{' && open > 0 && open < 127 { x.state.holes += 1 }
+        if c == '}' && open > 1 { x.state.holes -= 1 }
+        if c == '(' { x.naming = false }
+        if c > ' ' { x.after_value = c == ')' || c == ']' || c == '}' }
+    }
+}
+
+priv fn hl_skip_word(mut x: HlLexer, line: str) {
+    while x.pos < x.end && (hl_is_word(line.byte(x.pos)) || line.byte(x.pos) == '$' && x.lang == .TypeScript) {
+        x.pos += 1
+    }
+}
+
+priv fn hl_word(mut x: HlLexer, line: str) {
+    hl_skip_word(mut x, line)
+    let word: view str = line[x.start..x.pos]
+    let next = hl_at(line, x.pos)
+    if (next == '"' || next == '\'' || next == '#') && hl_is_prefix(x.lang, word) && hl_prefixed(mut x, line, word) {
+        return
+    }
+    // After a dot a keyword is a member name, but `..` is a range or a spread.
+    let member = x.start > 0 && line.byte(x.start - 1) == '.' && !(x.start > 1 && line.byte(x.start - 2) == '.')
+    let kind: TokenKind = if x.naming && next != '.' {
+        .Function
+    } else if (!member || word == "await") && hl_is_keyword(x.lang, word) {
+        .Keyword
+    } else if !member && hl_is_soft_keyword(x.lang, word) && hl_opens_operand(line, x.pos) {
+        .Keyword
+    } else if hl_is_type(x.lang, word) {
+        .Type
+    } else if next == '(' || next == '!' && x.lang == .Rust && hl_at(line, x.pos + 1) != '=' {
+        .Function
+    } else {
+        .Text
+    }
+    x.naming = match word { "fn" | "def" | "function" => kind == .Keyword, _ => x.naming && next == '.' }
+    x.after_value = kind != .Keyword
+    if kind != .Text { hl_emit(mut x, kind) }
+}
+
+/// Whether what follows a soft keyword makes it one: `type Foo` and `race {`, but not `type = 1`,
+/// `all.len()`, `match(x)` or `f(view)`.
+priv fn hl_opens_operand(line: str, from: u64) -> bool {
+    let i = from
+    while hl_at(line, i) == ' ' { i += 1 }
+    let c = hl_at(line, i)
+    c == '{' || c == '"' || c == '\'' || i > from && (hl_is_word(c) || c == '(' || c == '[' || c == '.' || c == '!')
+}
+
+/// A string behind a prefix, or a raw identifier like `r#type`. False if `pos` is at neither.
+priv fn hl_prefixed(mut x: HlLexer, line: str, word: str) -> bool {
+    if x.lang == .Python || !word.contains("r") {
+        if line.byte(x.pos) == '#' { return false }
+        hl_open_quote(mut x, line)
+        return true
+    }
+    let i = x.pos
+    while hl_at(line, i) == '#' { i += 1 }
+    let hashes = i - x.pos
+    if hl_at(line, i) == '"' {
+        x.pos = i + 1
+        hl_raw(mut x, line, hashes)
+        return true
+    }
+    if hashes != 1 || !hl_is_word_start(hl_at(line, i)) { return false }
+    x.pos = i
+    hl_skip_word(mut x, line)
+    true
+}
+
+priv fn hl_number(mut x: HlLexer, line: str) {
+    let hex = line.byte(x.pos) == '0' && hl_at(line, x.pos + 1) == 'x'
+    while x.pos < x.end {
+        let c = line.byte(x.pos)
+        let sign = (c == '+' || c == '-') && !hex && (line.byte(x.pos - 1) == 'e' || line.byte(x.pos - 1) == 'E')
+        if !hl_is_word(c) && !((sign || c == '.') && hl_is_digit(hl_at(line, x.pos + 1))) { break }
+        x.pos += 1
+    }
+    hl_emit(mut x, .Number)
+    x.after_value = true
+}
+
+/// Rust's `'`: a character, or a lifetime or label.
+priv fn hl_tick(mut x: HlLexer, line: str) {
+    let c = hl_at(line, x.pos + 1)
+    let width: u64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+    if c == '\\' {
+        hl_open_quote(mut x, line)
+    } else if c != '\'' && hl_at(line, x.pos + 1 + width) == '\'' {
+        x.pos += width + 2
+        hl_emit(mut x, .String)
+    } else {
+        x.pos += 1
+        if hl_is_word_start(c) {
+            hl_skip_word(mut x, line)
+            hl_emit(mut x, .Type)
+        }
+    }
+}
+
+/// The end of the regex literal at `pos`, or 0 if it is not one.
+priv fn hl_regex_end(x: HlLexer, line: str) -> u64 {
+    if x.pos > 0 && line.byte(x.pos - 1) == '<' { return 0 } // `</div>`
+    let in_class = false
+    let i = x.pos + 1
+    while i < x.end {
+        let c = line.byte(i)
+        i += 1
+        if c == '\\' { i += 1 }
+        if c == '[' { in_class = true }
+        if c == ']' { in_class = false }
+        if c == '/' && !in_class {
+            while i < x.end && hl_is_word(line.byte(i)) { i += 1 } // flags
+            return i
+        }
+    }
+    0
+}
+
+/// The string whose opening quote is at `pos`.
+priv fn hl_open_quote(mut x: HlLexer, line: str) {
+    let quote = line.byte(x.pos)
+    let triple = hl_triples(x.lang, quote) && hl_at(line, x.pos + 1) == quote && hl_at(line, x.pos + 2) == quote
+    let run: u8 = if triple { 3 } else { 1 }
+    x.pos += run.to_u64()
+    hl_quote(mut x, line, quote, run)
+}
+
+/// The rest of a string, up to its end, a hole, or the end of the line.
+priv fn hl_quote(mut x: HlLexer, line: str, quote: u8, run: u8) {
+    let has_holes = hl_has_holes(x.lang, quote)
+    let continues = run == 3 || hl_multiline(x.lang, quote)
+    x.state.mode = .Code
+    x.after_value = true
+    while x.pos < x.end {
+        let c = line.byte(x.pos)
+        let next = hl_at(line, x.pos + 1)
+        if c == '\\' {
+            // Before the end of the line it continues any string on the next one.
+            continues = continues || x.pos + 1 == x.end
+            x.pos = std.num.min(x.pos + 2, x.end)
+        } else if c == quote && (run == 1 || next == quote && hl_at(line, x.pos + 2) == quote) {
+            x.pos += run.to_u64()
+            hl_emit(mut x, .String)
+            return
+        } else if has_holes && c == '$' && next == '$' && x.lang == .Blood {
+            x.pos += 2
+        } else if has_holes && c == '$' && next == '{' && x.state.holes >> 56 == 0 {
+            hl_emit(mut x, .String)
+            x.pos += 2
+            hl_emit(mut x, .Operator)
+            x.state.holes = x.state.holes << 8 | (if run == 3 { 129 } else { 1 })
+            x.after_value = false
+            return
+        } else {
+            x.pos += 1
+        }
+    }
+    hl_emit(mut x, .String)
+    if continues { x.state.mode = .Quote { quote: quote, run: run } }
+}
+
+/// The rest of a raw string.
+priv fn hl_raw(mut x: HlLexer, line: str, hashes: u64) {
+    x.state.mode = .Raw { hashes: hashes }
+    while x.pos < x.end {
+        let c = line.byte(x.pos)
+        x.pos += 1
+        if c != '"' { continue }
+        let n: u64 = 0
+        while n < hashes && hl_at(line, x.pos + n) == '#' { n += 1 }
+        if n == hashes {
+            x.pos += n
+            x.state.mode = .Code
+            break
+        }
+    }
+    hl_emit(mut x, .String)
+}
+
+/// The rest of a block comment. Rust's nest.
+priv fn hl_comment(mut x: HlLexer, line: str, depth: u32) {
+    let open = depth
+    while x.pos < x.end && open > 0 {
+        let c = line.byte(x.pos)
+        let next = hl_at(line, x.pos + 1)
+        if c == '*' && next == '/' {
+            x.pos += 2
+            open -= 1
+        } else if c == '/' && next == '*' && x.lang == .Rust {
+            x.pos += 2
+            open += 1
+        } else {
+            x.pos += 1
+        }
+    }
+    hl_emit(mut x, .Comment)
+    x.state.mode = if open == 0 { .Code } else { .Comment { depth: open } }
+}
+
+// ---- Tests ----
+
+/// The text with each span as `[kind text]`, and the state after its last line.
+priv fn hl_mark(lang: Lang, text: str) -> (str, LexState) {
+    let out = ""
+    let state = LexState.start()
+    for line in text.split("\n") {
+        if !out.is_empty() { out.push("\n") }
+        let result = highlight_line(lang, state, line)
+        let at: u64 = 0
+        for span in result.spans {
+            let name = match span.kind {
+                .Text => "text", .Keyword => "k", .Type => "t", .String => "s",
+                .Number => "n", .Comment => "c", .Function => "f", .Operator => "o",
+            }
+            out.push(line[at..span.start])
+            out.push("[$name ${line[span.start..span.end]}]")
+            at = span.end
+        }
+        out.push(line[at..])
+        state = result.state
+    }
+    (out, state)
+}
+
+/// Like `hl_mark`, for text that ends outside any string or comment.
+priv fn hl_marked(lang: Lang, text: str) -> str {
+    let (out, state) = hl_mark(lang, text)
+    if state == LexState.start() { out } else { "$out <open: $state>" }
+}
+
+test "paths choose the language" {
+    assert lang_for_path("src/app.ts") == .TypeScript
+    assert lang_for_path("a.test.tsx") == .TypeScript
+    assert lang_for_path("x.cjs") == .TypeScript
+    assert lang_for_path("/a.b/main.py") == .Python
+    assert lang_for_path("lib.rs") == .Rust
+    assert lang_for_path("src/highlight.blood") == .Blood
+    assert lang_for_path("README.md") == .Plain
+    assert lang_for_path("src.rs/Makefile") == .Plain
+    assert lang_for_path("py") == .Plain
+    assert lang_for_path("") == .Plain
+}
+
+test "plain text has no spans" {
+    assert hl_marked(.Plain, "let x = \"1\" // no") == "let x = \"1\" // no"
+}
+
+test "typescript tokens" {
+    assert hl_marked(.TypeScript, "const n: number = 0x1f + 1.5e-3 // hi") == "[k const] n: [t number] [o =] [n 0x1f] [o +] [n 1.5e-3] [c // hi]"
+    assert hl_marked(.TypeScript, "export function $$go(a: Foo) { return a?.if }") == "[k export] [k function] [f $$go](a: [t Foo]) { [k return] a[o ?].if }"
+    assert hl_marked(.TypeScript, "let s = 'it\\'s' + \"x\"") == "[k let] s [o =] [s 'it\\'s'] [o +] [s \"x\"]"
+    assert hl_marked(.TypeScript, "type A = B; const type = o.type") == "[k type] [t A] [o =] [t B]; [k const] type [o =] o.type"
+    assert hl_marked(.TypeScript, "import { get } from 'x'") == "[k import] { get } [k from] [s 'x']"
+}
+
+test "typescript regex heuristic" {
+    assert hl_marked(.TypeScript, "x = /[/\"`]\\//gi.test(y)") == "x [o =] [s /[/\"`]\\//gi].[f test](y)"
+    assert hl_marked(.TypeScript, "a / b / (c) / 2") == "a [o /] b [o /] (c) [o /] [n 2]"
+    assert hl_marked(.TypeScript, "<b>x</b><br />") == "[o <]b[o >]x[o <][o /]b[o ><]br [o />]"
+}
+
+test "python tokens" {
+    assert hl_marked(.Python, "def run(self, n: int) -> None:  # go") == "[k def] [f run]([k self], n: [t int]) [o ->] [k None]:  [c # go]"
+    assert hl_marked(.Python, "x = rb'a\\'' + f\"{y}\" // 2") == "x [o =] [s rb'a\\''] [o +] [s f\"{y}\"] [o /][o /] [n 2]"
+    assert hl_marked(.Python, "match = match.group(1)") == "match [o =] match.[f group]([n 1])"
+    assert hl_marked(.Python, "match cmd:") == "[k match] cmd:"
+}
+
+test "rust tokens" {
+    assert hl_marked(.Rust, "pub fn f<'a>(x: &'a str) -> Vec<u8> {") == "[k pub] [k fn] [f f][o <][t 'a][o >](x: [o &][t 'a] [t str]) [o ->] [t Vec][o <][t u8][o >] {"
+    assert hl_marked(.Rust, "let c = ['a', '\\'', 'é', '\\u{1F600}', b'x'];") == "[k let] c [o =] [[s 'a'], [s '\\''], [s 'é'], [s '\\u{1F600}'], [s b'x']];"
+    assert hl_marked(.Rust, "println!(\"{}\", 0..10u32)") == "[f println][o !]([s \"{}\"], [n 0]..[n 10u32])"
+    assert hl_marked(.Rust, "r#type r\"a\\\" br##\"b\"# \"## MAX") == "r#type [s r\"a\\\"] [s br##\"b\"# \"##] MAX"
+    assert hl_marked(.Rust, "x.await // '") == "x.[k await] [c // ']"
+}
+
+test "blood tokens" {
+    assert hl_marked(.Blood, "pub fn Point.from<T>(move p: T) -> u64 {") == "[k pub] [k fn] [t Point].[f from][o <][t T][o >]([k move] p: [t T]) [o ->] [t u64] {"
+    assert hl_marked(.Blood, "let all = race { xs.all(1) } /// doc") == "[k let] all [o =] [k race] { xs.[f all]([n 1]) } [c /// doc]"
+    assert hl_marked(.Blood, "if c == '\"' { fail .No }") == "[k if] c [o ==] [s '\"'] { [k fail] .[t No] }"
+    assert hl_marked(.Blood, r#"f("a $b $${ \" ${g("x", { 1 })} z", r"\")"#) == r#"[f f]([s "a $b $${ \" ][o ${][f g]([s "x"], { [n 1] })[o }][s  z"], [s r"\"])"#
+}
+
+test "block comments cross lines" {
+    assert hl_marked(.TypeScript, "a /* /* b\n\n c */ d") == "a [c /* /* b]\n\n[c  c */] d"
+    assert hl_marked(.Rust, "a /*/ /* b */\n c */ d") == "a [c /*/ /* b */]\n[c  c */] d"
+    let (_, open) = hl_mark(.Rust, "/* /*")
+    assert open.mode == .Comment { depth: 2 }
+}
+
+test "strings cross lines" {
+    assert hl_marked(.Python, "a = \"\"\"b ' \"\"\n\n'''\\\"\"\"\"c") == "a [o =] [s \"\"\"b ' \"\"]\n\n[s '''\\\"\"\"\"]c"
+    assert hl_marked(.Python, "'''\n\"\"\"\n'''c") == "[s ''']\n[s \"\"\"]\n[s ''']c"
+    assert hl_marked(.Rust, "\"a\nb\" c") == "[s \"a]\n[s b\"] c"
+    assert hl_marked(.Rust, "r##\"a\"#\n\"\n\"## b") == "[s r##\"a\"#]\n[s \"]\n[s \"##] b"
+    assert hl_marked(.Blood, "\"a\nb\" c") == "[s \"a]\n[s b\"] c"
+    assert hl_marked(.Blood, "\"\"\"\n\"a\" $${b\n+ 1}\n\"\"\" c") == "[s \"\"\"]\n[s \"a\" ][o $${]b\n[o +] [n 1][o }]\n[s \"\"\"] c"
+}
+
+test "a backslash continues a string for one line" {
+    assert hl_marked(.Python, "'a\\\nb' c") == "[s 'a\\]\n[s b'] c"
+    assert hl_marked(.TypeScript, "'a\\\n\nb") == "[s 'a\\]\n\nb"
+    assert hl_marked(.TypeScript, "'a\nb") == "[s 'a]\nb"
+}
+
+test "template literals hold code" {
+    assert hl_marked(.TypeScript, r"`a ${ {x: `b${1}`} } c` d") == r"[s `a ][o ${] {x: [s `b][o ${][n 1][o }][s `]} [o }][s  c`] d"
+    assert hl_marked(.TypeScript, "`a\n\n$${ f(\n/* } */ 1)} b\n` c") == "[s `a]\n\n[o $${] [f f](\n[c /* } */] [n 1])[o }][s  b]\n[s `] c"
+}
+
+test "holes past the nesting limit are string text" {
+    let (_, open) = hl_mark(.TypeScript, "`$${".repeat(9))
+    assert open.mode == .Quote { quote: '`', run: 1 }
+    assert open.holes == 0x0101010101010101
+    let deepest = "${"`$${".repeat(8)}${"}`".repeat(8)}"
+    assert hl_marked(.TypeScript, deepest).ends_with("[o }][s `]")
+}
+
+test "a carriage return is not highlighted" {
+    assert hl_marked(.TypeScript, "a // b\r\n'c\\\r\nd'\r") == "a [c // b]\r\n[s 'c\\]\r\n[s d']\r"
+}
+
+/// A small seeded generator: the test runner cannot supply a `std.Tape`.
+priv fn hl_pick(mut seed: u64, below: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (seed >> 33) % below
+}
+
+test "random tokens keep the span invariants" {
+    let seed: u64 = 1
+    let langs: Vec<Lang> = [.TypeScript, .Python, .Rust, .Blood]
+    let soup: Vec<str> = [
+        "\"", "'", "`", "\"\"\"", "'''", "\\", "$", "$${", "$$$$", "{", "}", "/", "//", "/*", "*/", "#", "r", "r#", "r##\"",
+        "\"##", "b'", "rb", "'a", "'a'", "'é'", "é", "→", "😀", " ", "\r", "\t", "0", "1.", "0x", "1e-", ".", "..", "<", "!",
+        "(", ")", "[", "]", "fn ", "def ", "type ", "match", "race ", "Foo", "X", "_", "@", "=", "\u{0}",
+    ]
+    for lang in langs {
+        let state = LexState.start()
+        for _ in 0..500 {
+            let line = ""
+            for _ in 0..hl_pick(mut seed, 14) { line.push(soup[hl_pick(mut seed, soup.len())]) }
+            let result = highlight_line(lang, state, line)
+            let at: u64 = 0
+            for span in result.spans {
+                assert span.start >= at && span.start < span.end && span.end <= line.len()
+                assert line.is_char_boundary(span.start) && line.is_char_boundary(span.end)
+                assert span.kind != .Text
+                at = span.end
+            }
+            let again = highlight_line(lang, state, line)
+            assert again.state == result.state && again.spans == result.spans
+            state = result.state
+        }
+    }
+}

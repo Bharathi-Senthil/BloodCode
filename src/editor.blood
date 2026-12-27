@@ -1,0 +1,560 @@
+namespace bloodcode.editor
+
+// The editor without its window: tabs, caret and selection, undo, save, and the visible lines.
+// The shell calls these functions for keys and clicks, then draws `Tab.view`.
+//
+// Memory per tab, on top of its Buffer: the undo history (the text each step removed and added)
+// and one 16-byte highlighter state per 256 lines shown so far.
+//
+// Offsets are bytes; columns are characters (code points, so a combined emoji takes several steps).
+
+/// Longest part of a line that is highlighted and drawn. The rest of the line stays editable.
+pub const EDITOR_LINE_BYTES: u64 = 4096
+
+/// Lines between remembered highlighter states.
+priv const ED_STATE_EVERY: u64 = 256
+
+/// Blocks of `ED_STATE_EVERY` lines the highlighter reads to catch up after a jump. A longer jump
+/// starts afresh, so a comment or string opened far above may be coloured as code.
+priv const ED_CATCH_UP: u64 = 80
+
+@derive(Copy, Eq, Show)
+pub enum CaretMove { Left, Right, Up, Down, LineStart, LineEnd, FileStart, FileEnd }
+
+/// A replaced range: `removed` was at `at`, `added` took its place.
+priv struct EdStep { at: u64, removed: str, added: str, caret: u64, anchor: u64 }
+
+/// One visible line. `select_from..select_to` is the selected byte range within `text`.
+pub struct ViewLine {
+    pub number: u64,
+    pub text: str,
+    pub spans: Vec<bloodcode.highlight.Span>,
+    pub select_from: u64,
+    pub select_to: u64,
+}
+
+pub struct Tab {
+    pub path: str,
+    priv buffer: bloodcode.buffer.Buffer,
+    priv lang: bloodcode.highlight.Lang,
+    pub caret: u64,
+    /// The other end of the selection; equal to `caret` when nothing is selected.
+    pub anchor: u64,
+    /// The column that Up and Down aim for.
+    priv goal: Option<u64>,
+    priv steps: Vec<EdStep>,
+    /// Steps in effect: undo lowers it, redo raises it.
+    priv done: u64,
+    /// `done` at the last save, or None once that state can no longer be reached.
+    priv saved: Option<u64>,
+    /// The next typed character may join the last step.
+    priv joining: bool,
+    /// `states[i]` is the highlighter's state before line `i * ED_STATE_EVERY`.
+    priv states: Vec<bloodcode.highlight.LexState>,
+}
+
+pub struct Editor { pub tabs: Vec<Tab>, pub active: u64 }
+
+pub fn Tab.from_text(path: str, move text: str) -> Tab {
+    Tab {
+        path: path.clone(),
+        buffer: bloodcode.buffer.Buffer.from_text(move text),
+        lang: bloodcode.highlight.lang_for_path(path),
+        caret: 0,
+        anchor: 0,
+        goal: .None,
+        steps: [],
+        done: 0,
+        saved: .Some(0),
+        joining: false,
+        states: [bloodcode.highlight.LexState.start()],
+    }
+}
+
+pub fn Tab.text(t: Tab) -> str { t.buffer.slice(0, t.buffer.len()) }
+
+pub fn Tab.line_count(t: Tab) -> u64 { t.buffer.line_count() }
+
+pub fn Tab.is_dirty(t: Tab) -> bool {
+    match t.saved { .Some(n) => n != t.done, .None => true }
+}
+
+pub fn Tab.selected_text(t: Tab) -> str {
+    t.buffer.slice(std.num.min(t.caret, t.anchor), std.num.max(t.caret, t.anchor))
+}
+
+/// Line and column of the caret, both counted from 0.
+pub fn Tab.caret_line_col(t: Tab) -> (u64, u64) {
+    let line = t.buffer.line_at(t.caret)
+    (line, ed_chars(t.buffer.slice(t.buffer.line_start(line), t.caret)))
+}
+
+// ---- Editing ----
+
+/// Replaces the selection, or inserts at the caret.
+pub fn Tab.type_text(mut t: Tab, text: str) {
+    let from = std.num.min(t.caret, t.anchor)
+    let to = std.num.max(t.caret, t.anchor)
+    if from == to && text.len() == 0 { return }
+    // Typing on is one step until a new line, a caret move, an undo or a save.
+    let joins = t.joining && from == to && t.done == t.steps.len() && !text.contains("\n")
+    if joins {
+        t.steps[t.done - 1].added.push(text)
+    } else {
+        ed_forget_redo(mut t)
+        t.steps.push(EdStep {
+            at: from, removed: t.buffer.slice(from, to), added: text.clone(), caret: t.caret, anchor: t.anchor,
+        })
+        t.done += 1
+    }
+    ed_replace(mut t, from, to, text)
+    t.caret = from + text.len()
+    t.anchor = t.caret
+    t.joining = !text.contains("\n")
+}
+
+/// Starts a new line in the file's own style.
+pub fn Tab.type_newline(mut t: Tab) {
+    let crlf = t.buffer.line_count() > 1 && t.buffer.slice(0, t.buffer.line_start(1)).ends_with("\r\n")
+    t.type_text(if crlf { "\r\n" } else { "\n" })
+}
+
+/// Deletes the selection, or the character before the caret.
+pub fn Tab.backspace(mut t: Tab) {
+    if t.caret == t.anchor { t.anchor = ed_before(t.buffer, t.caret) }
+    t.type_text("")
+    t.joining = false
+}
+
+/// Deletes the selection, or the character after the caret.
+pub fn Tab.delete_forward(mut t: Tab) {
+    if t.caret == t.anchor { t.anchor = ed_after(t.buffer, t.caret) }
+    t.type_text("")
+    t.joining = false
+}
+
+pub fn Tab.undo(mut t: Tab) {
+    if t.done == 0 { return }
+    t.done -= 1
+    let step = t.steps[t.done].clone()
+    ed_replace(mut t, step.at, step.at + step.added.len(), step.removed)
+    ed_place(mut t, step.caret, step.anchor)
+}
+
+pub fn Tab.redo(mut t: Tab) {
+    if t.done == t.steps.len() { return }
+    let step = t.steps[t.done].clone()
+    t.done += 1
+    ed_replace(mut t, step.at, step.at + step.removed.len(), step.added)
+    let end = step.at + step.added.len()
+    ed_place(mut t, end, end)
+}
+
+// ---- Caret ----
+
+/// Moves the caret. With `select` the anchor stays, so the selection grows or shrinks.
+pub fn Tab.move_caret(mut t: Tab, to: CaretMove, select: bool) {
+    let line = t.buffer.line_at(t.caret)
+    let goal: Option<u64> = .None
+    let selected = t.caret != t.anchor && !select
+    let caret = match to {
+        // Without Shift, Left and Right first collapse a selection to its edge.
+        .Left => if selected { std.num.min(t.caret, t.anchor) } else { ed_before(t.buffer, t.caret) },
+        .Right => if selected { std.num.max(t.caret, t.anchor) } else { ed_after(t.buffer, t.caret) },
+        .Up | .Down => {
+            let (_, col) = t.caret_line_col()
+            let aim = t.goal ?? col
+            goal = .Some(aim)
+            if to == .Up && line == 0 {
+                0
+            } else if to == .Down && line + 1 == t.buffer.line_count() {
+                t.buffer.len()
+            } else {
+                ed_offset(t.buffer, if to == .Up { line - 1 } else { line + 1 }, aim)
+            }
+        },
+        .LineStart => t.buffer.line_start(line),
+        .LineEnd => ed_line_end(t.buffer, line),
+        .FileStart => 0,
+        .FileEnd => t.buffer.len(),
+    }
+    ed_place(mut t, caret, if select { t.anchor } else { caret })
+    t.goal = goal
+}
+
+/// Puts the caret at a line and column (in characters), clamped to the text: a click.
+pub fn Tab.go_to(mut t: Tab, line: u64, col: u64, select: bool) {
+    let caret = ed_offset(t.buffer, line, col)
+    ed_place(mut t, caret, if select { t.anchor } else { caret })
+}
+
+/// Selects a search hit: `len` bytes at byte `col` of a line, as `files.Hit` gives them.
+pub fn Tab.select_hit(mut t: Tab, line: u64, col: u64, len: u64) {
+    let start = t.buffer.line_start(line) + col
+    ed_place(mut t, std.num.min(start + len, t.buffer.len()), std.num.min(start, t.buffer.len()))
+}
+
+// ---- Drawing ----
+
+/// Lines `first..first + count`, fewer at the end of the file.
+pub fn Tab.view(mut t: Tab, first: u64, count: u64) -> Vec<ViewLine> {
+    let out: Vec<ViewLine> = []
+    let end = std.num.min(first + count, t.buffer.line_count())
+    if first >= end { return out }
+    let state = ed_state_before(mut t, first)
+    let from = std.num.min(t.caret, t.anchor)
+    let to = std.num.max(t.caret, t.anchor)
+    for n in first..end {
+        let start = t.buffer.line_start(n)
+        let text = ed_line(t.buffer, n)
+        let lit = bloodcode.highlight.highlight_line(t.lang, state, text)
+        state = lit.state
+        let len = text.len()
+        out.push(ViewLine {
+            number: n,
+            select_from: std.num.min(std.num.max(from, start) - start, len),
+            select_to: std.num.min(std.num.max(to, start) - start, len),
+            spans: lit.spans.clone(),
+            text: move text,
+        })
+    }
+    out
+}
+
+/// The highlighter's state before `line`, remembering states on the way.
+priv fn ed_state_before(mut t: Tab, line: u64) -> bloodcode.highlight.LexState {
+    let start = bloodcode.highlight.LexState.start()
+    if t.lang == .Plain { return start }
+    let block = line / ED_STATE_EVERY
+    let known = std.num.min(block, t.states.len() - 1)
+    let far = block - known > ED_CATCH_UP
+    let state = if far { start } else { t.states[known] }
+    let n = if far { block * ED_STATE_EVERY } else { known * ED_STATE_EVERY }
+    while n < line {
+        state = bloodcode.highlight.highlight_line(t.lang, state, ed_line(t.buffer, n)).state
+        n += 1
+        if !far && n % ED_STATE_EVERY == 0 && n / ED_STATE_EVERY == t.states.len() { t.states.push(state) }
+    }
+    state
+}
+
+// ---- Files ----
+
+pub fn Editor.new() -> Editor { Editor { tabs: [], active: 0 } }
+
+/// Shows the file, reading it unless it is already open. Fails with `Malformed` if it is not UTF-8.
+pub fn Editor.open(mut e: Editor, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for i in 0..e.tabs.len() {
+        if e.tabs[i].path == path {
+            e.active = i
+            return
+        }
+    }
+    let text = std.sys.Fs.read_text(path)?
+    e.tabs.push(Tab.from_text(path, move text))
+    e.active = e.tabs.len() - 1
+}
+
+/// Writes a tab to its file. If that fails the old file is intact and the tab stays dirty.
+pub fn Editor.save(mut e: Editor, tab: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(e.tabs[tab].path, e.tabs[tab].text())?
+    e.tabs[tab].saved = .Some(e.tabs[tab].done)
+    e.tabs[tab].joining = false
+}
+
+/// Closes a tab. The shell asks first if it is dirty.
+pub fn Editor.close(mut e: Editor, tab: u64) {
+    let _ = try e.tabs.remove(tab)
+    if e.active > tab || e.active > 0 && e.active == e.tabs.len() { e.active -= 1 }
+}
+
+// ---- Helpers ----
+
+priv fn ed_replace(mut t: Tab, from: u64, to: u64, text: str) {
+    // A state is still right if its line starts at or before the edit's line.
+    let keep = t.buffer.line_at(from) / ED_STATE_EVERY + 1
+    if t.states.len() > keep { t.states.truncate(keep) }
+    t.buffer.delete(from, to)
+    t.buffer.insert(from, text)
+    t.goal = .None
+}
+
+priv fn ed_place(mut t: Tab, caret: u64, anchor: u64) {
+    t.caret = caret
+    t.anchor = anchor
+    t.goal = .None
+    t.joining = false
+}
+
+priv fn ed_forget_redo(mut t: Tab) {
+    t.steps.truncate(t.done)
+    if (t.saved ?? 0) > t.done { t.saved = .None }
+}
+
+/// Line `n` for drawing: without its line ending, at most `EDITOR_LINE_BYTES` long.
+priv fn ed_line(b: bloodcode.buffer.Buffer, n: u64) -> str {
+    let start = b.line_start(n)
+    b.slice(start, std.num.min(ed_line_end(b, n), start + EDITOR_LINE_BYTES))
+}
+
+/// Offset of the end of line `n`, before its "\n" or "\r\n".
+priv fn ed_line_end(b: bloodcode.buffer.Buffer, n: u64) -> u64 {
+    if n + 1 >= b.line_count() { return b.len() }
+    ed_before(b, b.line_start(n + 1))
+}
+
+/// The offset one character before `at`; "\r\n" counts as one.
+priv fn ed_before(b: bloodcode.buffer.Buffer, at: u64) -> u64 {
+    if at < 2 { return 0 }
+    if b.slice(at - 2, at) == "\r\n" { return at - 2 }
+    let i = at - 1
+    // The buffer moves an offset inside a character back to its start, so this slice is empty there.
+    while i > 0 && b.slice(i, at).len() != at - i { i -= 1 }
+    at - b.slice(i, at).len()
+}
+
+/// The offset one character after `at`; "\r\n" counts as one.
+priv fn ed_after(b: bloodcode.buffer.Buffer, at: u64) -> u64 {
+    let end = b.len()
+    if at >= end { return end }
+    if b.slice(at, at + 2) == "\r\n" { return at + 2 }
+    let to = at + 1
+    while b.slice(at, to).len() == 0 { to += 1 }
+    to
+}
+
+/// Characters in `s`: every byte that does not continue one.
+priv fn ed_chars(s: str) -> u64 {
+    let n = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) & 192 != 128 { n += 1 }
+    }
+    n
+}
+
+/// Offset of a line and column, clamped to the text.
+priv fn ed_offset(b: bloodcode.buffer.Buffer, line: u64, col: u64) -> u64 {
+    let n = std.num.min(line, b.line_count() - 1)
+    let at = b.line_start(n)
+    let end = ed_line_end(b, n)
+    for _ in 0..col {
+        if at >= end { return end }
+        at = ed_after(b, at)
+    }
+    at
+}
+
+// ---- Tests ----
+
+test "typing joins into one undo step until a new line or a caret move" {
+    let t = Tab.from_text("a.txt", "")
+    t.type_text("a")
+    t.type_text("b")
+    t.type_newline()
+    t.type_text("c")
+    assert t.text() == "ab\nc"
+    t.undo()
+    assert t.text() == "ab\n"
+    t.undo()
+    t.undo()
+    assert t.text() == ""
+    t.undo()
+    t.redo()
+    assert t.text() == "ab"
+    t.move_caret(.Left, false)
+    t.type_text("x")
+    t.undo()
+    assert t.text() == "ab"
+}
+
+test "a new edit after undo drops the redo steps" {
+    let t = Tab.from_text("a.txt", "")
+    t.type_text("one")
+    t.undo()
+    t.type_text("two")
+    t.redo()
+    assert t.text() == "two"
+}
+
+test "a selection is replaced, and undo restores the text and the selection" {
+    let t = Tab.from_text("a.txt", "hello world")
+    t.go_to(0, 6, false)
+    t.move_caret(.LineEnd, true)
+    assert t.selected_text() == "world"
+    t.type_text("you")
+    assert t.text() == "hello you"
+    t.undo()
+    assert t.text() == "hello world"
+    assert t.selected_text() == "world"
+}
+
+test "the caret steps over whole characters and CRLF" {
+    let t = Tab.from_text("a.txt", "é😀\r\nx")
+    t.move_caret(.Right, false)
+    assert t.caret == 2
+    t.move_caret(.Right, false)
+    assert t.caret == 6
+    t.move_caret(.Right, false)
+    assert t.caret == 8
+    t.move_caret(.Left, false)
+    assert t.caret == 6
+    t.move_caret(.LineEnd, false)
+    assert t.caret == 6
+    t.backspace()
+    assert t.text() == "é\r\nx"
+    t.type_newline()
+    assert t.text() == "é\r\n\r\nx"
+    t.delete_forward()
+    assert t.text() == "é\r\nx"
+}
+
+test "up and down keep the column across a short line and stop at the ends" {
+    let t = Tab.from_text("a.txt", "abcdef\nx\nabcdef")
+    t.go_to(0, 4, false)
+    t.move_caret(.Down, false)
+    assert t.caret == 8
+    t.move_caret(.Down, false)
+    let (line, col) = t.caret_line_col()
+    assert line == 2
+    assert col == 4
+    t.move_caret(.Down, false)
+    assert t.caret == 15
+    t.go_to(0, 3, false)
+    t.move_caret(.Up, false)
+    assert t.caret == 0
+}
+
+test "left and right collapse a selection to its edge" {
+    let t = Tab.from_text("a.txt", "abcdef")
+    t.go_to(0, 1, false)
+    t.go_to(0, 4, true)
+    t.move_caret(.Left, false)
+    assert t.caret == 1
+    assert t.anchor == 1
+}
+
+test "dirty follows the saved state through undo and redo" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "x")?
+        let e = Editor.new()
+        e.open("a.txt")?
+        assert !e.tabs[0].is_dirty()
+        e.tabs[0].type_text("1")
+        assert e.tabs[0].is_dirty()
+        e.save(0)?
+        assert std.sys.Fs.read_text("a.txt")? == "1x"
+        assert !e.tabs[0].is_dirty()
+        e.tabs[0].type_text("2")
+        e.tabs[0].undo()
+        assert e.tabs[0].text() == "1x"
+        assert !e.tabs[0].is_dirty()
+        e.tabs[0].undo()
+        assert e.tabs[0].is_dirty()
+        e.tabs[0].type_text("3")
+        assert e.tabs[0].is_dirty()
+        e.tabs[0].undo()
+        assert e.tabs[0].is_dirty()
+    }
+}
+
+test "opening twice shows the same tab, and closing keeps a valid active tab" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a", "")?
+        std.sys.write_text("b", "")?
+        let e = Editor.new()
+        e.open("a")?
+        e.open("b")?
+        e.open("a")?
+        assert e.tabs.len() == 2
+        assert e.active == 0
+        e.open("b")?
+        e.close(0)
+        assert e.active == 0
+        assert e.tabs[0].path == "b"
+        e.close(0)
+        assert e.tabs.len() == 0
+        let missing: Option<()> = try e.open("nope")
+        assert missing is .None
+        std.sys.Fs.write("binary", [0xff, 0xfe])?
+        let binary: Option<()> = try e.open("binary")
+        assert binary is .None
+        assert e.tabs.len() == 0
+    }
+}
+
+test "the view returns only the lines asked for, clipped, with the selection" {
+    let long = "x".repeat(10000)
+    let t = Tab.from_text("a.log", "one\r\n$long\nthree")
+    t.go_to(0, 1, false)
+    t.move_caret(.FileEnd, true)
+    let v = t.view(0, 2)
+    assert v.len() == 2
+    assert v[0].text == "one"
+    assert v[0].select_from == 1
+    assert v[0].select_to == 3
+    assert v[1].text.len() == EDITOR_LINE_BYTES
+    assert t.view(2, 50).len() == 1
+    assert t.view(3, 5).len() == 0
+}
+
+test "highlighting deep in a file knows about a comment opened far above" {
+    let filler = "a b\n".repeat(600)
+    let t = Tab.from_text("a.ts", "/*\n$filler*/ let x = 1\n")
+    let deep = t.view(550, 1)
+    assert deep[0].spans[0].kind == .Comment
+    let end = t.view(601, 1)
+    assert end[0].spans[1].kind == .Keyword
+    // Removing the opening must reach the remembered states below it.
+    t.go_to(0, 0, false)
+    t.delete_forward()
+    let after = t.view(550, 1)
+    assert after[0].spans.len() == 0
+}
+
+test "a search hit opens and selects the text that was searched for" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("r")?
+        std.sys.write_text("r/a.rs", "one\r\nété needle\n")?
+        let found = bloodcode.files.find_in_files("r", "needle", 10)
+        assert found.hits.len() == 1
+        let hit = found.hits[0].clone()
+        let e = Editor.new()
+        e.open(hit.path)?
+        e.tabs[0].select_hit(hit.line, hit.col, 6)
+        assert e.tabs[0].selected_text() == "needle"
+        let (line, col) = e.tabs[0].caret_line_col()
+        assert line == 1
+        assert col == 10
+    }
+}
+
+test "random edits undo to the original and redo to the result" {
+    let words: Vec<str> = ["a", "é", "\n", "😀b", "\r\n", "xyz"]
+    for seed in 0..12u64 {
+        let r = std.rand.seeded(seed)
+        let original = "one\ntwo é\r\nthree"
+        let t = Tab.from_text("a.rs", original.clone())
+        let model = original.clone()
+        for _ in 0..25u64 {
+            t.go_to(r.below(6), r.below(6), r.below(3) == 0)
+            let from = std.num.min(t.caret, t.anchor)
+            let to = std.num.max(t.caret, t.anchor)
+            let word = words[r.below(words.len())].clone()
+            t.type_text(word)
+            let head = model[0..from]
+            let tail = model[to..]
+            model = "$head$word$tail"
+            assert t.text() == model
+            if r.below(4) == 0 {
+                t.undo()
+                t.redo()
+                assert t.text() == model
+            }
+        }
+        for _ in 0..30u64 { t.undo() }
+        assert t.text() == original
+        assert !t.is_dirty()
+        for _ in 0..30u64 { t.redo() }
+        assert t.text() == model
+    }
+}

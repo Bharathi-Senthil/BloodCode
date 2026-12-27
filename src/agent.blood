@@ -1,0 +1,641 @@
+namespace bloodcode.agent
+
+// The AI chat panel: chat state, the request JSON, and the parser for the streamed reply of the
+// Claude Messages API. Chat only: the model has no tools and cannot edit files.
+// The API key is an argument from `Chat.ask` down to the transport. It is never stored in a `Chat`,
+// and `agent_fail` removes it from every message that a user can see.
+
+pub const AGENT_DEFAULT_MODEL: str = "claude-opus-5-6"
+/// The most a reply may use, the model's thinking included.
+pub const AGENT_MAX_TOKENS: u64 = 64000
+/// The largest streamed event accepted. A larger one ends the reply instead of filling memory.
+pub const AGENT_MAX_EVENT_BYTES: u64 = 1048576
+/// How much of a reply's start is kept, to explain an HTTP error.
+priv const AGENT_HEAD_BYTES: u64 = 8192
+
+// ---- Chat state
+
+@derive(Copy, Eq)
+pub enum ChatRole { User, Assistant }
+
+/// A piece of a file that the user attached to a question.
+pub struct ChatContext { pub path: str, pub text: str }
+
+pub struct ChatMessage { pub role: ChatRole, pub text: str, pub context: Option<ChatContext> }
+
+@derive(Eq)
+pub enum ChatStatus { Idle, Streaming, Failed(str) }
+
+/// Tokens of the last reply.
+@derive(Copy, Eq)
+pub struct ChatUsage { pub input_tokens: u64, pub output_tokens: u64 }
+
+pub struct Chat {
+    pub model: str,
+    pub messages: Vec<ChatMessage>,
+    /// Goes with the next question, then moves into its message.
+    pub context: Option<ChatContext>,
+    pub status: ChatStatus,
+    pub usage: ChatUsage,
+}
+
+pub fn Chat.new() -> Chat {
+    Chat {
+        model: AGENT_DEFAULT_MODEL,
+        messages: [],
+        context: .None,
+        status: .Idle,
+        usage: ChatUsage { input_tokens: 0, output_tokens: 0 },
+    }
+}
+
+pub fn Chat.attach(mut c: Chat, path: str, text: str) {
+    c.context = .Some(ChatContext { path: path.clone(), text: text.clone() })
+}
+
+/// Sends `question` and appends the reply to `c.messages`, returning when the reply has ended.
+/// `on_text` gets each piece of text as it arrives. The outcome is in `c.status`.
+/// Without a usable key nothing is added to the chat, so the question can be asked again.
+pub fn Chat.ask(mut c: Chat, question: str, on_text: str -> ()) needs { AgentTransport, std.sys.Env } {
+    if question.trim().is_empty() { return }
+    let key = (std.sys.Env.var("ANTHROPIC_API_KEY") ?? "").trim()
+    if key.is_empty() {
+        c.status = .Failed("No API key. Set the ANTHROPIC_API_KEY environment variable and restart BloodCode.")
+        return
+    }
+    if !agent_key_is_plain(key) {
+        c.status = .Failed("ANTHROPIC_API_KEY contains a space or a character that no API key has. Check its value.")
+        return
+    }
+    let context = c.context.clone()
+    c.context = .None
+    c.messages.push(ChatMessage { role: .User, text: question.clone(), context: move context })
+    let body = c.request_json()
+    c.status = .Streaming
+    c.messages.push(ChatMessage { role: .Assistant, text: "", context: .None })
+
+    let reply = c.messages.len() - 1
+    let parser = SseParser.new()
+    let head = std.bytes.Bytes.new()
+    let stop = ""
+    let problem = ""
+    let status = try {
+        AgentTransport.send(key, body, { chunk =>
+            let room = AGENT_HEAD_BYTES - head.len()
+            head.push_bytes(chunk[0..std.num.min(room, chunk.len())])
+            for event in parser.feed(chunk) {
+                match event {
+                    .Text(text) => {
+                        c.messages[reply].text.push(text)
+                        on_text(text)
+                    },
+                    .Stop(reason) => stop = reason.clone(),
+                    .Usage(usage) => c.usage = usage,
+                    .Error(message) => problem = message.clone(),
+                }
+            }
+            problem.is_empty()
+        })?
+    } catch {
+        AgentSendError { message } => {
+            // A connection that breaks after the last event has cost nothing.
+            if problem.is_empty() && !parser.is_done() { problem = message }
+            0
+        },
+    }
+    if status != 0 && status != 200 {
+        problem = agent_http_problem(status, head)
+    } else if problem.is_empty() && !parser.is_done() {
+        problem = "The reply ended early."
+    } else if problem.is_empty() {
+        problem = agent_stop_problem(stop)
+    }
+    // The API asks clients to drop what a refused reply said, and rejects empty messages.
+    if stop == "refusal" || c.messages[reply].text.is_empty() { c.messages.truncate(reply) }
+    if problem.is_empty() { c.status = .Idle } else { agent_fail(mut c, key, problem) }
+}
+
+/// Records a failure, with the key cut out in case a server or curl repeated it.
+priv fn agent_fail(mut c: Chat, key: str, message: str) {
+    c.status = .Failed(message.replace(key, "[API key]"))
+}
+
+/// Printable ASCII only: anything else could end the header line that carries the key. No quote or
+/// backslash either: curl's config escapes those, and `agent_fail` could miss the escaped form.
+priv fn agent_key_is_plain(key: str) -> bool {
+    std.bytes.of_str(key).all({ b => b > 32 && b < 127 && b != 34 && b != 92 })
+}
+
+/// Why a reply that ended normally is not a full answer; "" if it is one.
+priv fn agent_stop_problem(reason: str) -> str {
+    match reason {
+        "end_turn" => "",
+        "stop_sequence" => "",
+        "max_tokens" => "The reply was cut off: it reached the length limit.",
+        "model_context_window_exceeded" => "The reply was cut off: the chat is too long for the model. Start a new chat.",
+        "refusal" => "The model declined to answer this question.",
+        _ => "The reply stopped early ($reason).",
+    }
+}
+
+/// Explains an HTTP error from the start of its body, which is JSON unless a proxy wrote it.
+priv fn agent_http_problem(status: u32, body: std.bytes.Bytes) -> str {
+    let v = std.json.Value.parse(body.to_str() ?? "") ?? std.json.Value.Null
+    let detail = agent_error_text(v)
+    if detail.is_empty() { "HTTP $status" } else { "HTTP $status: $detail" }
+}
+
+// ---- Request
+
+/// The body of POST /v1/messages.
+pub fn Chat.request_json(c: Chat) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", c.model)
+    w.field_u64("max_tokens", AGENT_MAX_TOKENS)
+    w.field_bool("stream", true)
+    w.key("messages")
+    w.begin_array()
+    for i in 0..c.messages.len() {
+        // A question that got no answer is not sent again: it may be what made the request fail.
+        let unanswered = c.messages[i].role == .User && i + 1 < c.messages.len()
+            && c.messages[i + 1].role == .User
+        if unanswered { continue }
+        w.begin_object()
+        w.field_str("role", if c.messages[i].role == .User { "user" } else { "assistant" })
+        w.field_str("content", agent_content(c.messages[i]))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn agent_content(m: ChatMessage) -> str {
+    match m.context {
+        .Some(at) => "From ${at.path}:\n\n<selection>\n${at.text}\n</selection>\n\n${m.text}",
+        .None => m.text.clone(),
+    }
+}
+
+// ---- Streamed reply
+
+pub enum SseEvent {
+    Text(str)
+    /// The API's stop reason, such as "end_turn".
+    Stop(str)
+    /// Totals so far.
+    Usage(ChatUsage)
+    /// The reply is over and incomplete.
+    Error(str)
+}
+
+/// Turns the bytes of a streamed reply into events. Chunks may be split anywhere: only whole lines
+/// are decoded, so a split character is never seen. Unknown events and deltas are skipped.
+pub struct SseParser {
+    priv line: std.bytes.Bytes,
+    priv data: str,
+    priv usage: ChatUsage,
+    priv done: bool,
+    priv failed: bool,
+}
+
+pub fn SseParser.new() -> SseParser {
+    SseParser {
+        line: std.bytes.Bytes.new(),
+        data: "",
+        usage: ChatUsage { input_tokens: 0, output_tokens: 0 },
+        done: false,
+        failed: false,
+    }
+}
+
+/// True once the API has said that the message is complete.
+pub fn SseParser.is_done(p: SseParser) -> bool { p.done }
+
+pub fn SseParser.feed(mut p: SseParser, chunk: [u8]) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = []
+    let at: u64 = 0
+    while at < chunk.len() && !p.done && !p.failed {
+        let newline = std.bytes.find_byte_opt(chunk[at..], 10)
+        let end = at + (newline ?? chunk.len() - at)
+        if p.line.len() + p.data.len() + (end - at) > AGENT_MAX_EVENT_BYTES {
+            agent_sse_fail(mut p, mut out, "The reply contained an event that is too large.")
+            break
+        }
+        p.line.push_bytes(chunk[at..end])
+        if newline is .Some(_) { agent_sse_line(mut p, mut out) }
+        at = end + 1
+    }
+    out
+}
+
+priv fn agent_sse_fail(mut p: SseParser, mut out: Vec<SseEvent>, message: str) {
+    p.failed = true
+    out.push(.Error(message.clone()))
+}
+
+/// Handles the complete line in `p.line`. An empty line ends an event.
+priv fn agent_sse_line(mut p: SseParser, mut out: Vec<SseEvent>) {
+    let text = p.line.to_str() ?? {
+        agent_sse_fail(mut p, mut out, "The reply was not valid UTF-8.")
+        return
+    }
+    p.line.clear()
+    let line = text.strip_suffix("\r") ?? text.clone()
+    if line.is_empty() {
+        let data = p.data.clone()
+        p.data = ""
+        if !data.is_empty() { agent_sse_event(mut p, mut out, data) }
+    } else if line.starts_with("data:") {
+        // Only `data` matters: its JSON repeats the event's name in `type`.
+        let value = line.strip_prefix("data:") ?? ""
+        if !p.data.is_empty() { p.data.push("\n") }
+        p.data.push(value.strip_prefix(" ") ?? value.clone())
+    }
+}
+
+priv fn agent_sse_event(mut p: SseParser, mut out: Vec<SseEvent>, data: str) {
+    let v = std.json.Value.parse(data) ?? {
+        agent_sse_fail(mut p, mut out, "The reply contained an event that is not valid JSON.")
+        return
+    }
+    match agent_json_str(v, "type") {
+        "message_start" => agent_sse_usage(mut p, mut out, agent_json_get(agent_json_get(v, "message"), "usage")),
+        "content_block_delta" => {
+            let delta = agent_json_get(v, "delta")
+            if agent_json_str(delta, "type") == "text_delta" { out.push(.Text(agent_json_str(delta, "text"))) }
+        },
+        "message_delta" => {
+            agent_sse_usage(mut p, mut out, agent_json_get(v, "usage"))
+            let reason = agent_json_str(agent_json_get(v, "delta"), "stop_reason")
+            if !reason.is_empty() { out.push(.Stop(reason)) }
+        },
+        "message_stop" => p.done = true,
+        "error" => {
+            let detail = agent_error_text(v)
+            agent_sse_fail(mut p, mut out, if detail.is_empty() { "The API reported an error." } else { detail })
+        },
+        _ => (),
+    }
+}
+
+/// Counts in the stream are running totals, and each event may leave some out.
+priv fn agent_sse_usage(mut p: SseParser, mut out: Vec<SseEvent>, usage: std.json.Value) {
+    if !usage.is_object() { return }
+    p.usage.input_tokens = agent_json_get(usage, "input_tokens").as_u64() ?? p.usage.input_tokens
+    p.usage.output_tokens = agent_json_get(usage, "output_tokens").as_u64() ?? p.usage.output_tokens
+    out.push(.Usage(p.usage))
+}
+
+/// "type: message" of an API error object, or "" if `v` is not one.
+priv fn agent_error_text(v: std.json.Value) -> str {
+    let e = agent_json_get(v, "error")
+    let kind = agent_json_str(e, "type")
+    let message = agent_json_str(e, "message")
+    if kind.is_empty() || message.is_empty() { "$kind$message" } else { "$kind: $message" }
+}
+
+/// The member `name`, or null if there is none.
+priv fn agent_json_get(v: std.json.Value, name: str) -> std.json.Value {
+    v.get(name) ?? std.json.Value.Null
+}
+
+priv fn agent_json_str(v: std.json.Value, name: str) -> str {
+    agent_json_get(v, name).as_str() ?? ""
+}
+
+// ---- Transport
+
+pub struct AgentSendError { pub message: str }
+
+pub service AgentTransport {
+    /// POSTs `body` and hands over the raw reply as it arrives, until `on_chunk` returns false.
+    /// Returns the HTTP status. Fails if there was no complete HTTP reply.
+    fn send(key: str, body: str, on_chunk: [u8] -> bool) -> u32 fails { AgentSendError }
+}
+
+/// Runs curl, because Blood's own TLS is unaudited. The key and the body go to curl's stdin as a
+/// config file, so neither shows up in the process list.
+pub layer AgentCurl: AgentTransport needs { std.sys.Process } {
+    fn send(key: str, body: str, on_chunk: [u8] -> bool) -> u32 fails { AgentSendError } {
+        agent_curl_send(key, body, on_chunk)?
+    }
+}
+
+priv fn agent_curl_send(key: str, body: str, on_chunk: [u8] -> bool) -> u32
+    needs { std.sys.Process } fails { AgentSendError } {
+    let report = try { agent_run_curl(agent_curl_config(key, body), on_chunk)? } catch {
+        std.sys.IoError { kind, .. } => fail AgentSendError {
+            message: "Could not run curl, which BloodCode needs to reach the API: ${kind.message()}",
+        },
+    }
+    // `None` means that `on_chunk` stopped a reply that was already streaming.
+    match report {
+        .Some(text) => agent_curl_status(text)?,
+        .None => 200,
+    }
+}
+
+/// `--disable`, which must come first, ignores the user's .curlrc.
+priv fn agent_curl_args() -> Vec<str> { ["--disable", "--config", "-"] }
+
+priv fn agent_curl_config(key: str, body: str) -> str {
+    let out = "silent\nshow-error\nno-buffer\nconnect-timeout = 30\n"
+    // The API sends pings while the model works, so five silent minutes mean a dead connection.
+    out.push("speed-limit = 1\nspeed-time = 300\n")
+    out.push("url = \"https://api.anthropic.com/v1/messages\"\n")
+    out.push("header = \"content-type: application/json\"\n")
+    out.push("header = \"anthropic-version: 2026-10-21\"\n")
+    out.push("header = ${agent_curl_quote("x-api-key: $key")}\n")
+    out.push("data-raw = ${agent_curl_quote(body)}\n")
+    // The status goes on a last line of its own on stderr; see `agent_curl_status`.
+    out.push("write-out = \"%{stderr}\\n%{http_code}\"\n")
+    out
+}
+
+/// A quoted curl config value. curl reads one line per option and knows these escapes.
+priv fn agent_curl_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+    "\"$escaped\""
+}
+
+/// Returns what curl wrote to stderr, or `None` if `on_chunk` stopped it.
+priv fn agent_run_curl(config: str, on_chunk: [u8] -> bool) -> Option<str>
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.Command {
+        program: "curl", args: agent_curl_args(), cwd: ".",
+        stdout: .Capture, stderr: .Capture, timeout_ns: 0,
+    }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    defer child.abort()
+    child.write_all(std.bytes.of_str(config).view_of())?
+    child.close_stdin()
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    while child.read_stdout_some(mut buf)? > 0 {
+        if !on_chunk(buf.view_of()) { return .None }
+        buf.clear()
+    }
+    while child.read_stderr_some(mut buf)? > 0 {}
+    .Some(buf.into_str_lossy())
+}
+
+/// The HTTP status from curl's stderr: any error message, then the status on the last line.
+priv fn agent_curl_status(report: str) -> u32 fails { AgentSendError } {
+    let last = report.rsplit_once("\n") ?? std.text.Pair { before: report.clone(), after: "" }
+    let status = std.num.parse_u32(last.after) ?? 0
+    let message = last.before.trim()
+    // curl can fail after a good status, when the connection breaks in the middle of a reply.
+    if status == 0 || (status == 200 && !message.is_empty()) {
+        fail AgentSendError { message: "The request failed: $message" }
+    }
+    status
+}
+
+// ---- Tests. No network and no real key: `AgentFake` answers from a list of chunks.
+
+priv const AGENT_TEST_KEY: str = "sk-test-SECRET"
+
+priv layer AgentFake(status: u32, chunks: Vec<str>, broken: str): AgentTransport {
+    fn send(key: str, body: str, on_chunk: [u8] -> bool) -> u32 fails { AgentSendError } {
+        for chunk in chunks {
+            if !on_chunk(std.bytes.of_str(chunk.replace("<key>", key)).view_of()) { return 200 }
+        }
+        if !broken.is_empty() { fail AgentSendError { message: broken.replace("<key>", key) } }
+        status
+    }
+}
+
+/// One event as the API sends it.
+priv fn agent_test_event(kind: str, rest: str) -> str {
+    "event: $kind\ndata: {\"type\":\"$kind\"$rest}\n\n"
+}
+
+priv fn agent_test_text(text: str) -> str {
+    agent_test_event("content_block_delta", ",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}")
+}
+
+priv fn agent_test_end(reason: str) -> str {
+    let out = agent_test_event("message_delta", ",\"delta\":{\"stop_reason\":\"$reason\"},\"usage\":{\"output_tokens\":12}")
+    out.push(agent_test_event("message_stop", ""))
+    out
+}
+
+/// A whole reply that says "Héllo 🎉\n" in two deltas, among events and deltas to skip.
+priv fn agent_test_stream() -> str {
+    let out = agent_test_event("message_start", ",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}")
+    out.push(": a comment\n")
+    out.push(agent_test_event("ping", ""))
+    out.push(agent_test_event("content_block_start", ",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}"))
+    out.push(agent_test_event("content_block_delta", ",\"index\":0,\"delta\":{\"type\":\"new_delta\",\"text\":\"no\"}"))
+    out.push(agent_test_text("Hé"))
+    out.push(agent_test_event("new_event", ",\"delta\":[1]"))
+    out.push(agent_test_text("llo 🎉\n"))
+    out.push(agent_test_event("content_block_stop", ",\"index\":0"))
+    out.push(agent_test_end("end_turn"))
+    out
+}
+
+/// Events as one readable line, with neighbouring texts joined.
+priv fn agent_test_summary(events: Vec<SseEvent>) -> str {
+    let text = ""
+    let rest = ""
+    for event in events {
+        match event {
+            .Text(t) => text.push(t),
+            .Stop(reason) => rest.push("|stop $reason"),
+            .Usage(u) => rest.push("|usage ${u.input_tokens} ${u.output_tokens}"),
+            .Error(message) => rest.push("|error $message"),
+        }
+    }
+    "$text$rest"
+}
+
+/// Feeds the two halves of `raw`, split at byte `at`.
+priv fn agent_test_feed(raw: str, at: u64) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let p = SseParser.new()
+    let events = p.feed(bytes.view_of()[0..at])
+    for event in p.feed(bytes.view_of()[at..]) { events.push(event.clone()) }
+    "${agent_test_summary(events)}|done ${p.is_done()}"
+}
+
+/// Asks "Hi" with a key set and returns the status text, "idle" for success.
+priv fn agent_test_ask(mut c: Chat) -> str needs { AgentTransport } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", AGENT_TEST_KEY)
+        c.ask("Hi", { _ => () })
+    }
+    agent_test_status(c)
+}
+
+priv fn agent_test_status(c: Chat) -> str {
+    match c.status {
+        .Idle => "idle",
+        .Streaming => "streaming",
+        .Failed(message) => message.clone(),
+    }
+}
+
+test "request JSON decodes back to the chat" {
+    let c = Chat.new()
+    let ugly = "a \"quoted\" \\ line\r\nnaïve 日本 🎉\ttab"
+    c.messages.push(ChatMessage { role: .User, text: "never answered", context: .None })
+    c.messages.push(ChatMessage { role: .User, text: ugly.clone(), context: .None })
+    c.messages.push(ChatMessage { role: .Assistant, text: "ok", context: .None })
+    c.messages.push(ChatMessage { role: .User, text: "why?", context: .Some(ChatContext { path: "src/é.ts", text: ugly.clone() }) })
+    let v = std.json.Value.parse(c.request_json())?
+    assert agent_json_str(v, "model") == "claude-opus-5-6"
+    assert agent_json_get(v, "stream").as_bool() == .Some(true)
+    assert agent_json_get(v, "max_tokens").as_u64() == .Some(64000)
+    let messages = agent_json_get(v, "messages")
+    assert messages.len() == 3
+    assert agent_json_str(messages.at(0)?, "role") == "user"
+    assert agent_json_str(messages.at(0)?, "content") == ugly
+    assert agent_json_str(messages.at(1)?, "role") == "assistant"
+    assert agent_json_str(messages.at(2)?, "content") == "From src/é.ts:\n\n<selection>\n$ugly\n</selection>\n\nwhy?"
+}
+
+test "a full stream, with LF, with CRLF and with data on two lines" {
+    let want = "Héllo 🎉\n|usage 25 1|usage 25 12|stop end_turn|done true"
+    assert agent_test_feed(agent_test_stream(), 0) == want
+    assert agent_test_feed(agent_test_stream().replace("\n", "\r\n"), 0) == want
+    assert agent_test_feed("data: {\"type\":\ndata:\"message_stop\"}\n\n", 0) == "|done true"
+}
+
+test "the same stream split at every byte, and fed one byte at a time" {
+    let raw = agent_test_stream().replace("\n", "\r\n")
+    let want = agent_test_feed(raw, 0)
+    for at in 1..raw.len() { assert agent_test_feed(raw, at) == want }
+    let raw = std.bytes.of_str(agent_test_stream())
+    let p = SseParser.new()
+    let events: Vec<SseEvent> = []
+    for i in 0..raw.len() {
+        for event in p.feed(raw.view_of()[i..i + 1]) { events.push(event.clone()) }
+    }
+    assert agent_test_summary(events) == "Héllo 🎉\n|usage 25 1|usage 25 12|stop end_turn"
+}
+
+test "error, broken and oversized events end the stream" {
+    let raw = agent_test_text("Hel")
+    raw.push(agent_test_event("error", ",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}"))
+    raw.push(agent_test_text("lo"))
+    assert agent_test_feed(raw, 0) == "Hel|error overloaded_error: Overloaded|done false"
+    assert agent_test_feed("data: {oops\n\n", 0) == "|error The reply contained an event that is not valid JSON.|done false"
+    let p = SseParser.new()
+    let bad: Vec<u8> = [100, 255, 10]
+    assert agent_test_summary(p.feed(bad.view_of())) == "|error The reply was not valid UTF-8."
+    let endless = Vec.filled(AGENT_MAX_EVENT_BYTES / 2 + 1, 120u8)
+    let big = SseParser.new()
+    assert big.feed(endless.view_of()).is_empty()
+    assert agent_test_summary(big.feed(endless.view_of())) == "|error The reply contained an event that is too large."
+    assert big.line.len() + big.data.len() <= AGENT_MAX_EVENT_BYTES
+}
+
+test "asking appends the reply and uses up the context" {
+    provide { AgentFake(200, [agent_test_stream()], ""), std.sys.Env.Test } {
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", " $AGENT_TEST_KEY\n")
+        let c = Chat.new()
+        c.attach("a.rs", "fn a() {}")
+        let shown = ""
+        c.ask("What is this?", { text => shown.push(text) })
+        assert c.status == .Idle
+        assert shown == "Héllo 🎉\n"
+        assert c.messages.len() == 2
+        assert c.messages[0].context is .Some(_)
+        assert c.context is .None
+        assert c.messages[1].role == .Assistant
+        assert c.messages[1].text == shown
+        assert c.usage == ChatUsage { input_tokens: 25, output_tokens: 12 }
+        c.ask("  ", { _ => () })
+        assert c.messages.len() == 2
+    }
+}
+
+test "replies that end early or badly are failures, and keep their text unless refused" {
+    let c = Chat.new()
+    provide { AgentFake(200, [agent_test_text("Hel")], "") } {
+        assert agent_test_ask(mut c) == "The reply ended early."
+    }
+    assert c.messages[1].text == "Hel"
+    provide { AgentFake(0, [agent_test_text("Hel")], "curl: (18) transfer closed") } {
+        assert agent_test_ask(mut c) == "curl: (18) transfer closed"
+    }
+    provide { AgentFake(0, [agent_test_text("Hel"), agent_test_end("end_turn")], "curl: (18) transfer closed") } {
+        assert agent_test_ask(mut c) == "idle"
+    }
+    let error = agent_test_event("error", ",\"error\":{\"type\":\"api_error\",\"message\":\"Oops\"}")
+    provide { AgentFake(200, [agent_test_text("Hel"), error, agent_test_text("lo")], "") } {
+        assert agent_test_ask(mut c) == "api_error: Oops"
+    }
+    assert c.messages.len() == 8
+    assert c.messages[7].text == "Hel"
+    provide { AgentFake(200, [agent_test_text("Hel"), agent_test_end("max_tokens")], "") } {
+        assert agent_test_ask(mut c) == "The reply was cut off: it reached the length limit."
+    }
+    assert c.messages.len() == 10
+    provide { AgentFake(200, [agent_test_text("Hel"), agent_test_end("refusal")], "") } {
+        assert agent_test_ask(mut c) == "The model declined to answer this question."
+    }
+    assert c.messages.len() == 11
+}
+
+test "HTTP errors are explained" {
+    let c = Chat.new()
+    let body = "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}"
+    provide { AgentFake(401, [body], "") } {
+        assert agent_test_ask(mut c) == "HTTP 401: authentication_error: invalid x-api-key"
+    }
+    assert c.messages.len() == 1
+    provide { AgentFake(502, ["<html>Bad", " gateway</html>"], "") } {
+        assert agent_test_ask(mut c) == "HTTP 502"
+    }
+}
+
+test "a missing or malformed key fails before anything is sent" {
+    provide { AgentFake(200, [agent_test_stream()], ""), std.sys.Env.Test } {
+        let c = Chat.new()
+        c.ask("Hi", { _ => () })
+        assert agent_test_status(c).contains("ANTHROPIC_API_KEY")
+        assert c.messages.is_empty()
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-SECRET\nx-evil: 1")
+        c.ask("Hi", { _ => () })
+        assert agent_test_status(c).contains("ANTHROPIC_API_KEY")
+        assert !agent_test_status(c).contains("SECRET")
+        assert c.messages.is_empty()
+    }
+}
+
+test "the key stays out of argv and of every status, and curl's config is escaped" {
+    assert !std.text.join(agent_curl_args(), " ").contains("SECRET")
+    let c = Chat.new()
+    provide { AgentFake(200, [], "curl: bad option x-api-key: <key>") } {
+        assert agent_test_ask(mut c) == "curl: bad option x-api-key: [API key]"
+    }
+    provide { AgentFake(401, ["{\"error\":{\"message\":\"bad key <key>\"}}"], "") } {
+        assert agent_test_ask(mut c) == "HTTP 401: bad key [API key]"
+    }
+    let event = agent_test_event("error", ",\"error\":{\"message\":\"<key>\"}")
+    provide { AgentFake(200, [event], "") } { assert agent_test_ask(mut c) == "[API key]" }
+    assert !c.request_json().contains("SECRET")
+    let config = agent_curl_config(AGENT_TEST_KEY, "{\"a\":\"b\\n\"}")
+    assert config.contains("\nheader = \"x-api-key: $AGENT_TEST_KEY\"\n")
+    assert config.contains("\ndata-raw = \"{\\\"a\\\":\\\"b\\\\n\\\"}\"\n")
+    assert agent_curl_quote("a\nurl = \"evil\"\r") == "\"a\\nurl = \\\"evil\\\"\\r\""
+}
+
+test "curl's report gives the status or the reason, and a missing curl says so" {
+    assert agent_curl_status("\n200")? == 200
+    assert agent_curl_status("\n529")? == 529
+    let why = try { "${agent_curl_status("curl: (6) Could not resolve host\n\n000")?}" } catch { AgentSendError { message } => message }
+    assert why == "The request failed: curl: (6) Could not resolve host"
+    let cut = try { "${agent_curl_status("curl: (18) transfer closed\n\n200")?}" } catch { AgentSendError { message } => message }
+    assert cut == "The request failed: curl: (18) transfer closed"
+    // The test runner cannot provide a layer that has needs, so this calls what `AgentCurl` calls.
+    provide { std.sys.Process.Test } {
+        let none = try { "${agent_curl_send(AGENT_TEST_KEY, "{}", { _ => true })?}" } catch { AgentSendError { message } => message }
+        assert none.starts_with("Could not run curl")
+        assert !none.contains("SECRET")
+    }
+}
+
