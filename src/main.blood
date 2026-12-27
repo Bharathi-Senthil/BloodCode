@@ -1,0 +1,146 @@
+namespace bloodcode
+
+// The program: opens the window, feeds its events to `App` and carries out what `App` asks for.
+
+@derive(Copy, Eq, Show)
+priv enum Win { Main }
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Threads.Live, bloodcode.agent.AgentCurl, pty.PtySys, std.os.Libc, ui.WindowHost } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        let root = if args.len() > 0 { args[0].clone() } else { "." }
+        root = try { std.sys.Fs.resolve(root)? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bloodcode: cannot open $root: ${kind.message()}")
+                return 1
+            },
+        }
+        let is_dir = try { std.sys.Fs.stat(root)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+        // Given a file, open its folder and show it.
+        let file: Option<str> = if is_dir { Option<str>.None } else { .Some(root.clone()) }
+        if !is_dir { root = (std.path.parent(root) ?? "/").clone() }
+        let app = bloodcode.shell.App.new(root)
+        if file is .Some(path) { let _ = app.open_file(path) }
+        run(mut app)
+    }
+}
+
+priv fn run(mut app: bloodcode.shell.App) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Threads, bloodcode.agent.AgentTransport, pty.PtySys, std.os.Libc }
+{
+    let r = ui.app.Runner.open<Win, bloodcode.shell.Msg>()
+    defer r.close()
+    let chat = bloodcode.chat.ChatWorker.new()
+    defer chat.close()
+    // The running shell, or none. A Vec because an Option's content cannot be changed in place.
+    let shells: Vec<bloodcode.term.Term> = []
+    defer end_shell(move shells)
+    // Watched by the window; -1 while no shell runs.
+    let term_fd: i32 = -1
+    let term_blocked = false
+    let title = "BloodCode: ${app.root}"
+    let acts: Vec<bloodcode.shell.Act> = []
+    let measured = false
+    while r.next(
+        mut app,
+        { s, mut sh => {
+            sh.window(.Main, title, 1280.0, 800.0)
+            sh.on_close(bloodcode.shell.Msg.Quit)
+            sh.on_change { w => bloodcode.shell.Msg.Resized { info: w } }
+            sh.on_quit(bloodcode.shell.Msg.Quit)
+            if term_fd >= 0 {
+                sh.fd(term_fd, bloodcode.shell.Msg.TermReady)
+                // The timer sends input that the shell was too busy to take, and notices a shell that
+                // ended while a program it left behind keeps the terminal open.
+                let wait = if term_blocked { std.time.millis(20) } else { std.time.millis(2000) }
+                sh.every("terminal", wait, bloodcode.shell.Msg.TermReady)
+            }
+            if s.chat_status is .Streaming { sh.every("chat", std.time.millis(50), bloodcode.shell.Msg.ChatTick) }
+        } },
+        { _w, s, mut v => { bloodcode.shell.draw(s, mut v) } },
+        { mut s, move m, mut cmds => {
+            let more = s.update(move m)
+            for act in more {
+                match act {
+                    .Focus { pane } => cmds.focus(bloodcode.shell.pane_id(pane)),
+                    .Quit => cmds.quit(),
+                    _ => {},
+                }
+            }
+            acts.append_move(move more)
+        } },
+    ) {
+        if !measured && r.is_open(.Main) {
+            measured = true
+            // Averaged over many letters, because a single width may be rounded.
+            let _ = r.with_window(.Main, |mut sh| {
+                app.cell_w = sh.measure_text("nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", bloodcode.shell.CODE_PT, ui.FACE_MONO, "") / 40.0
+            })
+            r.invalidate(.Main)
+        }
+        let todo = std.mem.take(mut acts)
+        if todo.is_empty() { continue }
+        for act in todo {
+            match act {
+                .Copy { text } => { let _ = r.with_window(.Main, |mut sh| { let _ = sh.clipboard_write(text) }) },
+                .Paste { pane } => {
+                    let text = ""
+                    let _ = r.with_window(.Main, |mut sh| { text = sh.clipboard_read() ?? "" })
+                    if pane is .Editor { app.paste(text) }
+                    if pane is .Terminal && shells.len() > 0 { shells[0].paste(text) }
+                },
+                .Ask { question, context } => {
+                    if !chat.ask(question, context) { app.return_draft(question) }
+                    app.show_chat(chat.messages(), chat.status())
+                },
+                .StopChat => chat.cancel(),
+                .NewChat => {
+                    std.mem.replace(mut chat, bloodcode.chat.ChatWorker.new()).close()
+                    app.show_chat(chat.messages(), chat.status())
+                },
+                .ChatPoll => if chat.poll() { app.show_chat(chat.messages(), chat.status()) },
+                .OpenTerm | .TermResize => {
+                    let (rows, cols) = app.term_size()
+                    if shells.len() > 0 { shells[0].resize(rows, cols) } else { app.notice = start_shell(mut shells, app.root, rows, cols) }
+                },
+                .TermKey { key, mods } => if shells.len() > 0 { shells[0].key(key, mods) },
+                .TermText { text } => if shells.len() > 0 { shells[0].text(text) },
+                .TermScroll { lines } => if shells.len() > 0 { shells[0].scroll(-lines) },
+                .TermPump => {
+                    if shells.len() > 0 && !shells[0].pump() {
+                        end_shell(std.mem.take(mut shells))
+                        app.end_terminal()
+                    }
+                },
+                _ => {},
+            }
+        }
+        term_fd = -1
+        if shells.len() > 0 {
+            term_fd = shells[0].fd()
+            term_blocked = shells[0].wants_write()
+            if app.term_open {
+                app.term_rows = shells[0].rows()
+                app.term_cursor = shells[0].cursor()
+            }
+        }
+        r.invalidate(.Main)
+    }
+    0
+}
+
+/// Returns "" or why there is no shell.
+priv fn start_shell(mut shells: Vec<bloodcode.term.Term>, root: str, rows: u64, cols: u64) -> str
+    needs { std.sys.Env, pty.PtySys, std.os.Libc }
+{
+    let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    try {
+        shells.push(bloodcode.term.Term.open(shell, root, rows, cols)?)
+        ""
+    } catch { std.sys.IoError { kind, .. } => "Could not start $shell: ${kind.message()}" }
+}
+
+priv fn end_shell(move shells: Vec<bloodcode.term.Term>) needs { pty.PtySys, std.os.Libc } {
+    shells.drain_with({ move t => t.close() })
+}

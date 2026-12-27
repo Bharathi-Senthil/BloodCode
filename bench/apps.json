@@ -6,6 +6,6 @@
   },
   "bloodcode": {
     "cmd": ["$BLOODCODE_BIN"],
-    "install": ["$BLOODCODE_BIN"]
+    "install": ["$BLOODCODE_BIN", "/usr/local/lib/libwgpu_native.so"]
   }
 }

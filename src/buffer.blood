@@ -239,7 +239,9 @@ priv fn buf_collect(b: Buffer, t: u32, start: u64, end: u64, mut out: str) {
     let from = std.num.max(start, mid)
     let to = std.num.min(end, after)
     if from < to {
-        out.push(buf_text(b, p.added).text[p.start + from - mid..p.start + to - mid])
+        // Not in one expression: slicing a field of a returned view copies the whole field first.
+        let text = buf_text(b, p.added)
+        out.push(text.text[p.start + from - mid..p.start + to - mid])
     }
     if end > after { buf_collect(b, p.right, std.num.max(start, after) - after, end - after, mut out) }
 }
@@ -498,4 +500,11 @@ test "random edits agree with a plain string" {
             assert b.slice(at, end) == if start < to { model[start..to].clone() } else { "" }
         }
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn buf_slice_len(b: Buffer) -> u64 { b.slice(2, 5).len() }
+
+test "reading a slice does not copy the text it comes from" {
+    assert buf_slice_len(Buffer.from_text(std.text.repeat("line\n", 1000))) == 3
 }

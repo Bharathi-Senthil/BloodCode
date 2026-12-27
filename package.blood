@@ -1,0 +1,13 @@
+/// BloodCode: the editor window over the modules in `src/`.
+Package {
+    name: "bloodcode"
+    src: "src"
+    entry: "bloodcode.main"
+    ffi: Ffi {} // for std.os.Libc, which pty reads and writes with
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+    ]
+}

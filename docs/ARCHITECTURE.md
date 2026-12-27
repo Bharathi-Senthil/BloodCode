@@ -1,13 +1,18 @@
 # BloodCode architecture
 
-The editor core is plain Blood with no UI dependency: state plus functions, tested without a window.
-The native shell (window, text drawing, input) sits on top and only draws what `editor` exposes.
+    main -> shell -> editor -> buffer
+         |        |         -> highlight
+         |        -> files    (tree, find in files)
+         |        -> git
+         -> term              (a shell in a pty)
+         -> chat -> agent     (AI chat)
 
-    shell (not built yet) -> editor -> buffer
-                                    -> highlight
-                                    -> files       (tree, find in files)
-                                    -> git
-                                    -> agent       (AI chat panel)
+`shell` holds what the window shows. `App.update` takes a message and returns `Act`s, the work that needs the
+window, the terminal or the chat; `main` carries those out. `draw` only reads. So everything but `main` and the
+drawing itself is tested without a window.
+
+One thread runs the window. Each AI reply gets a thread of its own that ends with it. The terminal never waits:
+the window wakes when the shell has written something, and reads at most 256 KB before it draws again.
 
 ## Module contracts
 
@@ -40,34 +45,42 @@ go to an append-only store; a balanced tree of pieces maps between them. Offsets
     Tree.rows(t, first: u64, count: u64) -> Vec<TreeRow { name, path, depth, is_dir, is_open }>
     find_in_files(root: str, needle: str, limit: u64) -> SearchResult { hits: Vec<Hit { path, line, col, text }>, truncated, skipped }
 
-**git**: runs `git status --porcelain=v2 --branch -z` and parses it. Not for untrusted folders yet: a
-repository's own config can name a clean filter that git runs (`core.fsmonitor` is already switched off).
+**git**: runs `git status --porcelain=v2 --branch -z` and parses it. Runs as soon as a folder is opened, so it
+must be safe on folders nobody has vetted: if the repository's own config names a filter program, it fails with
+`UnsafeConfig` instead of letting git run it, and git may not fetch or enter submodules.
 
     parse_status(raw: str) -> GitStatus { branch, commit, upstream, ahead, behind, entries: Vec<GitEntry { path, orig_path, index, worktree }> }
     git_status(root: str) -> GitStatus
 
-**agent**: chat state, request JSON and streaming-response parser for the Claude Messages API. Transport is
-injected; TLS in Blood is unaudited, so the live transport runs `curl` and passes the key on stdin, never in argv.
+**agent**: chat state, request JSON and streaming-response parser for the Claude Messages API. TLS in Blood is
+unaudited, so `curl` does the transport and gets the key on stdin, never in argv. The address is a constant: no
+setting or project file can send the key elsewhere.
+
+**chat**: runs a reply on its own thread. `ask`, `poll` and `cancel` return at once; `close` ends curl first.
+
+**term**: a shell in a pty, plus the `vt` package as the screen. What programs print is untrusted: requests
+to set the clipboard, open links or store images are dropped.
 
 **editor**: tabs, caret, selection, undo/redo, save, and `Tab.view(first, count)`, the visible lines ready to draw.
 
 ## Known limits
 
-- Opening a file reads it all into memory, and saving builds the whole text once more. A 100 MB file
-  therefore costs about 100 MB, and briefly 200 MB on save. `std.os.mmap_ro` exists for the first; a
-  streaming atomic write is needed for the second.
-- Files that are not UTF-8 are refused. Changes made to an open file by another program are not noticed.
+- A file is read whole, and saving builds its text once more: a 100 MB file costs about 100 MB, and briefly
+  twice that on save. Mapping the file (`std.sys.Fs.mmap_ro_os`) and a streaming save would fix both.
+- Files that are not UTF-8 are refused. Changes another program makes to an open file are not noticed, and
+  saving overwrites them. The file tree shows new files only after its folder is closed and opened again.
+- Text far along an extremely long line is not drawn, though it can be edited.
+- Search and git status run on the window's thread, so a very large folder can make it pause.
 - Search previews show the first 256 bytes of a line, so a hit further along is not visible in them.
-- `Chat.ask` blocks until the reply ends, so the shell must run it in a task. There is no cancel yet.
-- The process-spawning code in `git` and `agent` has only been type-checked and run against fakes.
+- A repository set up with `git lfs install --local` shows no git status (see `git` above). Colours in the tree
+  need the open folder to be the top of its repository. Changes inside submodules are not shown.
+- JSX text with apostrophes and Python f-strings are highlighted approximately.
+- The terminal has no text selection, and the wheel does nothing in full-screen programs such as `less`.
+- If BloodCode is killed (SIGKILL) during a silent AI reply, its curl process lives on for up to 5 minutes.
 
-## Next: a native build
+## Next
 
-1. Install the native toolchain and run `blood test` on `src/`.
-2. Run `git_status` and the curl transport for real, and measure a 100 MB open.
-3. Settle the UI layer before writing the shell. The first-party `ui` package needs Clang 19, Vulkan and
-   wgpu-native, and a review of 0.0.22 reports that standalone Linux apps using it fail to link:
-   https://www.bitdoze.com/blood-programming-language/. Measure an empty `ui` window first: if the
-   graphics driver alone passes 50 MB, the idle target needs a software-drawn window instead.
-4. Before writing a terminal, look at the first-party `vt` and `terminal` packages, and at `syntax`
-   before extending `highlight`.
+1. Measure on a machine with a GPU. That decides whether 50 MB is reachable with the `ui` package or needs a
+   window drawn without a graphics driver.
+2. Notice changes on disk, then memory-map large files.
+3. Language servers, started only when a file of that language is opened.

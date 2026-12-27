@@ -2,14 +2,19 @@ namespace bloodcode.agent
 
 // The AI chat panel: chat state, the request JSON, and the parser for the streamed reply of the
 // Claude Messages API. Chat only: the model has no tools and cannot edit files.
-// The API key is an argument from `Chat.ask` down to the transport. It is never stored in a `Chat`,
-// and `agent_fail` removes it from every message that a user can see.
+// One question goes `Chat.begin` -> `ChatRequest.send` -> `Chat.finish`. Only `send` waits, and it
+// does not touch the chat, so it can run on another thread (see chat.blood).
+// The API key is in the `ChatRequest` and nowhere else; `send` removes it from every message that
+// a user can see.
 
 pub const AGENT_DEFAULT_MODEL: str = "claude-opus-5-6"
 /// The most a reply may use, the model's thinking included.
 pub const AGENT_MAX_TOKENS: u64 = 64000
 /// The largest streamed event accepted. A larger one ends the reply instead of filling memory.
 pub const AGENT_MAX_EVENT_BYTES: u64 = 1048576
+priv const AGENT_URL: str = "https://api.anthropic.com/v1/messages"
+/// How often a reply that sends nothing checks whether it was stopped.
+priv const AGENT_POLL_NS: u64 = 100000000
 /// How much of a reply's start is kept, to explain an HTTP error.
 priv const AGENT_HEAD_BYTES: u64 = 8192
 
@@ -24,7 +29,7 @@ pub struct ChatContext { pub path: str, pub text: str }
 pub struct ChatMessage { pub role: ChatRole, pub text: str, pub context: Option<ChatContext> }
 
 @derive(Eq)
-pub enum ChatStatus { Idle, Streaming, Failed(str) }
+pub enum ChatStatus { Idle, Streaming, Stopped, Failed(str) }
 
 /// Tokens of the last reply.
 @derive(Copy, Eq)
@@ -33,8 +38,6 @@ pub struct ChatUsage { pub input_tokens: u64, pub output_tokens: u64 }
 pub struct Chat {
     pub model: str,
     pub messages: Vec<ChatMessage>,
-    /// Goes with the next question, then moves into its message.
-    pub context: Option<ChatContext>,
     pub status: ChatStatus,
     pub usage: ChatUsage,
 }
@@ -43,85 +46,114 @@ pub fn Chat.new() -> Chat {
     Chat {
         model: AGENT_DEFAULT_MODEL,
         messages: [],
-        context: .None,
         status: .Idle,
         usage: ChatUsage { input_tokens: 0, output_tokens: 0 },
     }
 }
 
-pub fn Chat.attach(mut c: Chat, path: str, text: str) {
-    c.context = .Some(ChatContext { path: path.clone(), text: text.clone() })
-}
+/// One question on its way to the API. Holds the key: never show, log or store it.
+pub struct ChatRequest { pub url: str, pub key: str, pub body: str }
 
-/// Sends `question` and appends the reply to `c.messages`, returning when the reply has ended.
-/// `on_text` gets each piece of text as it arrives. The outcome is in `c.status`.
-/// Without a usable key nothing is added to the chat, so the question can be asked again.
-pub fn Chat.ask(mut c: Chat, question: str, on_text: str -> ()) needs { AgentTransport, std.sys.Env } {
-    if question.trim().is_empty() { return }
+/// How a reply ended. The text of a refused reply is dropped, as the API asks.
+pub struct ChatEnd { pub status: ChatStatus, pub refused: bool }
+
+/// Adds `question` and an empty reply to the chat, and returns the request to send. `None` if there
+/// is nothing to send: a reply is still streaming, the question is blank, or there is no usable key
+/// (which `c.status` then says).
+pub fn Chat.begin(mut c: Chat, question: str, context: Option<ChatContext>) -> Option<ChatRequest>
+    needs { std.sys.Env }
+{
+    if c.status == .Streaming || question.trim().is_empty() { return .None }
     let key = (std.sys.Env.var("ANTHROPIC_API_KEY") ?? "").trim()
     if key.is_empty() {
         c.status = .Failed("No API key. Set the ANTHROPIC_API_KEY environment variable and restart BloodCode.")
-        return
+        return .None
     }
     if !agent_key_is_plain(key) {
         c.status = .Failed("ANTHROPIC_API_KEY contains a space or a character that no API key has. Check its value.")
-        return
+        return .None
     }
-    let context = c.context.clone()
-    c.context = .None
-    c.messages.push(ChatMessage { role: .User, text: question.clone(), context: move context })
+    let context = if agent_is_known(c, context) { Option<ChatContext>.None } else { context.clone() }
+    c.messages.push(ChatMessage { role: .User, text: question.clone(), context })
     let body = c.request_json()
-    c.status = .Streaming
     c.messages.push(ChatMessage { role: .Assistant, text: "", context: .None })
+    c.status = .Streaming
+    .Some(ChatRequest { url: AGENT_URL, key, body })
+}
 
+/// Whether the chat's last attachment is this same text, which every request sends again anyway.
+priv fn agent_is_known(c: Chat, context: Option<ChatContext>) -> bool {
+    let .Some(new) = context else { return false }
+    let known = false
+    for i in 0..c.messages.len() {
+        // A question without an answer is not sent again, and its attachment neither.
+        let answered = i + 1 < c.messages.len() && c.messages[i + 1].role == .Assistant
+        if answered && c.messages[i].context is .Some(old) { known = old.path == new.path && old.text == new.text }
+    }
+    known
+}
+
+/// Adds what an event of the reply brought.
+pub fn Chat.apply(mut c: Chat, event: SseEvent) {
+    match event {
+        .Text(text) => c.messages[c.messages.len() - 1].text.push(text),
+        .Usage(usage) => c.usage = usage,
+        _ => (),
+    }
+}
+
+/// Ends the reply. One without text is removed, because the API rejects blank messages.
+pub fn Chat.finish(mut c: Chat, end: ChatEnd) {
     let reply = c.messages.len() - 1
+    if end.refused || c.messages[reply].text.trim().is_empty() { c.messages.truncate(reply) }
+    c.status = end.status.clone()
+}
+
+/// Sends the request and returns when the reply has ended or, within about `AGENT_POLL_NS`, when
+/// `is_stopped` says so. `on_event` gets each event as it arrives.
+pub fn ChatRequest.send(r: ChatRequest, on_event: SseEvent -> (), is_stopped: () -> bool) -> ChatEnd
+    needs { AgentTransport }
+{
     let parser = SseParser.new()
     let head = std.bytes.Bytes.new()
     let stop = ""
     let problem = ""
+    let stopped = false
     let status = try {
-        AgentTransport.send(key, body, { chunk =>
+        AgentTransport.send(r, { chunk =>
             let room = AGENT_HEAD_BYTES - head.len()
             head.push_bytes(chunk[0..std.num.min(room, chunk.len())])
             for event in parser.feed(chunk) {
                 match event {
-                    .Text(text) => {
-                        c.messages[reply].text.push(text)
-                        on_text(text)
-                    },
                     .Stop(reason) => stop = reason.clone(),
-                    .Usage(usage) => c.usage = usage,
                     .Error(message) => problem = message.clone(),
+                    _ => on_event(event),
                 }
             }
-            problem.is_empty()
+            stopped = is_stopped()
+            !stopped && !parser.is_done() && problem.is_empty()
         })?
     } catch {
         AgentSendError { message } => {
-            // A connection that breaks after the last event has cost nothing.
-            if problem.is_empty() && !parser.is_done() { problem = message }
+            if problem.is_empty() { problem = message }
             0
         },
     }
     if status != 0 && status != 200 {
         problem = agent_http_problem(status, head)
     } else if problem.is_empty() && !parser.is_done() {
+        if stopped { return ChatEnd { status: .Stopped, refused: false } }
         problem = "The reply ended early."
     } else if problem.is_empty() {
         problem = agent_stop_problem(stop)
     }
-    // The API asks clients to drop what a refused reply said, and rejects empty messages.
-    if stop == "refusal" || c.messages[reply].text.is_empty() { c.messages.truncate(reply) }
-    if problem.is_empty() { c.status = .Idle } else { agent_fail(mut c, key, problem) }
-}
-
-/// Records a failure, with the key cut out in case a server or curl repeated it.
-priv fn agent_fail(mut c: Chat, key: str, message: str) {
-    c.status = .Failed(message.replace(key, "[API key]"))
+    // The key is cut out in case a server or curl repeated it.
+    let status: ChatStatus = if problem.is_empty() { .Idle } else { .Failed(problem.replace(r.key, "[API key]")) }
+    ChatEnd { status, refused: stop == "refusal" }
 }
 
 /// Printable ASCII only: anything else could end the header line that carries the key. No quote or
-/// backslash either: curl's config escapes those, and `agent_fail` could miss the escaped form.
+/// backslash either: curl's config escapes those, and `ChatRequest.send` could miss the escaped form.
 priv fn agent_key_is_plain(key: str) -> bool {
     std.bytes.of_str(key).all({ b => b > 32 && b < 127 && b != 34 && b != 92 })
 }
@@ -309,46 +341,42 @@ priv fn agent_json_str(v: std.json.Value, name: str) -> str {
 
 pub struct AgentSendError { pub message: str }
 
-pub service AgentTransport {
-    /// POSTs `body` and hands over the raw reply as it arrives, until `on_chunk` returns false.
+pub shareable service AgentTransport {
+    /// POSTs `r.body` to `r.url` and hands over the raw reply as it arrives, until `on_chunk` returns
+    /// false. While nothing arrives, `on_chunk` gets an empty chunk every `AGENT_POLL_NS`.
     /// Returns the HTTP status. Fails if there was no complete HTTP reply.
-    fn send(key: str, body: str, on_chunk: [u8] -> bool) -> u32 fails { AgentSendError }
+    fn send(r: ChatRequest, on_chunk: [u8] -> bool) -> u32 fails { AgentSendError }
 }
 
 /// Runs curl, because Blood's own TLS is unaudited. The key and the body go to curl's stdin as a
 /// config file, so neither shows up in the process list.
 pub layer AgentCurl: AgentTransport needs { std.sys.Process } {
-    fn send(key: str, body: str, on_chunk: [u8] -> bool) -> u32 fails { AgentSendError } {
-        agent_curl_send(key, body, on_chunk)?
-    }
-}
-
-priv fn agent_curl_send(key: str, body: str, on_chunk: [u8] -> bool) -> u32
-    needs { std.sys.Process } fails { AgentSendError } {
-    let report = try { agent_run_curl(agent_curl_config(key, body), on_chunk)? } catch {
-        std.sys.IoError { kind, .. } => fail AgentSendError {
-            message: "Could not run curl, which BloodCode needs to reach the API: ${kind.message()}",
-        },
-    }
-    // `None` means that `on_chunk` stopped a reply that was already streaming.
-    match report {
-        .Some(text) => agent_curl_status(text)?,
-        .None => 200,
+    fn send(r: ChatRequest, on_chunk: [u8] -> bool) -> u32 fails { AgentSendError } {
+        let report = try { agent_run_curl(agent_curl_config(r), on_chunk)? } catch {
+            std.sys.IoError { kind, .. } => fail AgentSendError {
+                message: "Could not run curl, which BloodCode needs to reach the API: ${kind.message()}",
+            },
+        }
+        // `None` means that `on_chunk` stopped a reply that was already streaming.
+        match report {
+            .Some(text) => agent_curl_status(text)?,
+            .None => 200,
+        }
     }
 }
 
 /// `--disable`, which must come first, ignores the user's .curlrc.
 priv fn agent_curl_args() -> Vec<str> { ["--disable", "--config", "-"] }
 
-priv fn agent_curl_config(key: str, body: str) -> str {
+priv fn agent_curl_config(r: ChatRequest) -> str {
     let out = "silent\nshow-error\nno-buffer\nconnect-timeout = 30\n"
     // The API sends pings while the model works, so five silent minutes mean a dead connection.
     out.push("speed-limit = 1\nspeed-time = 300\n")
-    out.push("url = \"https://api.anthropic.com/v1/messages\"\n")
+    out.push("url = ${agent_curl_quote(r.url)}\n")
     out.push("header = \"content-type: application/json\"\n")
     out.push("header = \"anthropic-version: 2026-10-21\"\n")
-    out.push("header = ${agent_curl_quote("x-api-key: $key")}\n")
-    out.push("data-raw = ${agent_curl_quote(body)}\n")
+    out.push("header = ${agent_curl_quote("x-api-key: ${r.key}")}\n")
+    out.push("data-raw = ${agent_curl_quote(r.body)}\n")
     // The status goes on a last line of its own on stderr; see `agent_curl_status`.
     out.push("write-out = \"%{stderr}\\n%{http_code}\"\n")
     out
@@ -369,10 +397,19 @@ priv fn agent_run_curl(config: str, on_chunk: [u8] -> bool) -> Option<str>
     }
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
     defer child.abort()
-    child.write_all(std.bytes.of_str(config).view_of())?
+    // curl hangs up when it rejects its config, and then says why on stderr.
+    child.write_all(std.bytes.of_str(config).view_of()) catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => (),
+        e => fail e,
+    }
     child.close_stdin()
     let buf = std.bytes.Bytes.with_capacity(16384)
-    while child.read_stdout_some(mut buf)? > 0 {
+    loop {
+        let more = try { child.read_stdout_within(mut buf, AGENT_POLL_NS)? > 0 } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true,
+            e => fail e,
+        }
+        if !more { break }
         if !on_chunk(buf.view_of()) { return .None }
         buf.clear()
     }
@@ -397,11 +434,11 @@ priv fn agent_curl_status(report: str) -> u32 fails { AgentSendError } {
 priv const AGENT_TEST_KEY: str = "sk-test-SECRET"
 
 priv layer AgentFake(status: u32, chunks: Vec<str>, broken: str): AgentTransport {
-    fn send(key: str, body: str, on_chunk: [u8] -> bool) -> u32 fails { AgentSendError } {
+    fn send(r: ChatRequest, on_chunk: [u8] -> bool) -> u32 fails { AgentSendError } {
         for chunk in chunks {
-            if !on_chunk(std.bytes.of_str(chunk.replace("<key>", key)).view_of()) { return 200 }
+            if !on_chunk(std.bytes.of_str(chunk.replace("<key>", r.key)).view_of()) { return 200 }
         }
-        if !broken.is_empty() { fail AgentSendError { message: broken.replace("<key>", key) } }
+        if !broken.is_empty() { fail AgentSendError { message: broken.replace("<key>", r.key) } }
         status
     }
 }
@@ -464,7 +501,9 @@ priv fn agent_test_feed(raw: str, at: u64) -> str {
 priv fn agent_test_ask(mut c: Chat) -> str needs { AgentTransport } {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("ANTHROPIC_API_KEY", AGENT_TEST_KEY)
-        c.ask("Hi", { _ => () })
+        let .Some(r) = c.begin("Hi", .None) else { return "not sent" }
+        let end = r.send({ event => c.apply(event) }, { => false })
+        c.finish(end)
     }
     agent_test_status(c)
 }
@@ -473,6 +512,7 @@ priv fn agent_test_status(c: Chat) -> str {
     match c.status {
         .Idle => "idle",
         .Streaming => "streaming",
+        .Stopped => "stopped",
         .Failed(message) => message.clone(),
     }
 }
@@ -532,23 +572,41 @@ test "error, broken and oversized events end the stream" {
     assert big.line.len() + big.data.len() <= AGENT_MAX_EVENT_BYTES
 }
 
-test "asking appends the reply and uses up the context" {
+test "asking appends the reply and takes the context along" {
     provide { AgentFake(200, [agent_test_stream()], ""), std.sys.Env.Test } {
         std.sys.Env.Test.set("ANTHROPIC_API_KEY", " $AGENT_TEST_KEY\n")
         let c = Chat.new()
-        c.attach("a.rs", "fn a() {}")
-        let shown = ""
-        c.ask("What is this?", { text => shown.push(text) })
+        assert c.begin("  ", .None) is .None
+        let .Some(r) = c.begin("What is this?", .Some(ChatContext { path: "a.rs", text: "fn a() {}" })) else { assert false; return }
+        assert r.url == "https://api.anthropic.com/v1/messages"
+        assert r.key == AGENT_TEST_KEY
+        assert c.status == .Streaming
+        assert c.begin("too soon", .None) is .None
+        let end = r.send({ event => c.apply(event) }, { => false })
+        c.finish(end)
         assert c.status == .Idle
-        assert shown == "Héllo 🎉\n"
         assert c.messages.len() == 2
         assert c.messages[0].context is .Some(_)
-        assert c.context is .None
         assert c.messages[1].role == .Assistant
-        assert c.messages[1].text == shown
+        assert c.messages[1].text == "Héllo 🎉\n"
         assert c.usage == ChatUsage { input_tokens: 25, output_tokens: 12 }
-        c.ask("  ", { _ => () })
-        assert c.messages.len() == 2
+    }
+}
+
+test "a stopped reply keeps its text, and a blank one is never sent back" {
+    provide { AgentFake(200, [agent_test_text("Hel"), agent_test_text("lo")], ""), std.sys.Env.Test } {
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", AGENT_TEST_KEY)
+        let c = Chat.new()
+        let .Some(r) = c.begin("Hi", .None) else { assert false; return }
+        let end = r.send({ event => c.apply(event) }, { => true })
+        c.finish(end)
+        assert c.status == .Stopped
+        assert c.messages[1].text == "Hel"
+    }
+    provide { AgentFake(200, [agent_test_text(" \n")], "") } {
+        let c = Chat.new()
+        let _ = agent_test_ask(mut c)
+        assert c.messages.len() == 1
     }
 }
 
@@ -595,11 +653,11 @@ test "HTTP errors are explained" {
 test "a missing or malformed key fails before anything is sent" {
     provide { AgentFake(200, [agent_test_stream()], ""), std.sys.Env.Test } {
         let c = Chat.new()
-        c.ask("Hi", { _ => () })
+        assert c.begin("Hi", .None) is .None
         assert agent_test_status(c).contains("ANTHROPIC_API_KEY")
         assert c.messages.is_empty()
         std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-SECRET\nx-evil: 1")
-        c.ask("Hi", { _ => () })
+        assert c.begin("Hi", .None) is .None
         assert agent_test_status(c).contains("ANTHROPIC_API_KEY")
         assert !agent_test_status(c).contains("SECRET")
         assert c.messages.is_empty()
@@ -618,7 +676,7 @@ test "the key stays out of argv and of every status, and curl's config is escape
     let event = agent_test_event("error", ",\"error\":{\"message\":\"<key>\"}")
     provide { AgentFake(200, [event], "") } { assert agent_test_ask(mut c) == "[API key]" }
     assert !c.request_json().contains("SECRET")
-    let config = agent_curl_config(AGENT_TEST_KEY, "{\"a\":\"b\\n\"}")
+    let config = agent_curl_config(ChatRequest { url: AGENT_URL, key: AGENT_TEST_KEY, body: "{\"a\":\"b\\n\"}" })
     assert config.contains("\nheader = \"x-api-key: $AGENT_TEST_KEY\"\n")
     assert config.contains("\ndata-raw = \"{\\\"a\\\":\\\"b\\\\n\\\"}\"\n")
     assert agent_curl_quote("a\nurl = \"evil\"\r") == "\"a\\nurl = \\\"evil\\\"\\r\""
@@ -631,11 +689,36 @@ test "curl's report gives the status or the reason, and a missing curl says so" 
     assert why == "The request failed: curl: (6) Could not resolve host"
     let cut = try { "${agent_curl_status("curl: (18) transfer closed\n\n200")?}" } catch { AgentSendError { message } => message }
     assert cut == "The request failed: curl: (18) transfer closed"
-    // The test runner cannot provide a layer that has needs, so this calls what `AgentCurl` calls.
-    provide { std.sys.Process.Test } {
-        let none = try { "${agent_curl_send(AGENT_TEST_KEY, "{}", { _ => true })?}" } catch { AgentSendError { message } => message }
+    provide { std.sys.Process.Test, AgentCurl } {
+        let c = Chat.new()
+        let none = agent_test_ask(mut c)
         assert none.starts_with("Could not run curl")
         assert !none.contains("SECRET")
     }
 }
 
+test "an unchanged file is attached once" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-test-SECRET")
+        let c = Chat.new()
+        let file = ChatContext { path: "a.rs", text: "one" }
+        let end = ChatEnd { status: .Idle, refused: false }
+
+        // The first question fails, so the second has to bring the file again.
+        assert c.begin("1", .Some(file.clone())) is .Some(_)
+        c.finish(end)
+        assert c.begin("2", .Some(file.clone())) is .Some(_)
+        c.apply(.Text("answer"))
+        c.finish(end)
+        assert c.messages[1].context is .Some(_)
+
+        assert c.begin("3", .Some(file.clone())) is .Some(_)
+        c.apply(.Text("answer"))
+        c.finish(end)
+        assert c.messages[3].context is .None
+
+        file.text = "two"
+        assert c.begin("4", .Some(file.clone())) is .Some(_)
+        assert c.messages[5].context is .Some(_)
+    }
+}

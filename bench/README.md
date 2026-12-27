@@ -28,8 +28,25 @@ Fresh profile, no added extensions, 4-core cloud container without a GPU, warm s
 | 10,000-file folder | 1,312 MB | 1.6 s |
 | 100 MB log | 1,215 MB | 1.3 s |
 
-Installed size: 1,000 MB. With `--disable-gpu`, no folder: 1,077 MB. BloodCode has no numbers yet: there is
-no native build to measure.
+Installed size: 1,000 MB. With `--disable-gpu`, no folder: 1,077 MB.
+
+## BloodCode, 27 December 2026
+
+Same machine and settings (`bloodcode-linux-nogpu.json`).
+
+| | Memory (PSS) | Until the UI is drawn |
+|---|---|---|
+| No large folder | 152 MB | 0.17 s |
+| 10,000-file folder | 152 MB | 0.17 s |
+| 100 MB log | 250 MB | 0.27 s |
+
+Installed size: 12.5 MB (3.2 MB for the program and 9.3 MB for wgpu-native; Blood, Clang and the system
+libraries are not counted).
+
+Where the 152 MB is, from one run's `/proc/PID/smaps`: LLVM, which the software driver compiles shaders with,
+59 MB; heap 27 MB (the driver's share is unknown); the driver's image memory 23 MB; Vulkan drivers 16 MB or more;
+wgpu-native 6 MB; the program 3 MB. Loading only the software driver
+(`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`) saves about 15 MB.
 
 ## Before publishing a comparison
 

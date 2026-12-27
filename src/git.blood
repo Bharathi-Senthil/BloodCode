@@ -47,27 +47,54 @@ pub struct GitStatus {
 pub enum GitError {
     GitMissing,                // no `git` program on PATH
     NotRepository,
+    UnsafeConfig,              // the repository's own config names a program that status would run
     Malformed { at: u64 },     // output not understood; `at` is the byte where the bad record starts
     Failed { message: str },   // anything else, in git's own words
 }
 
 /// Runs git and waits for it. `root` is any directory of the working tree.
 ///
-/// `core.fsmonitor` is switched off because a repository's own config can name a program there,
-/// which git would run just because the folder was opened. A `filter.<name>.clean` in that config
-/// can still run when git compares a changed file, so do not call this on an untrusted folder.
+/// Safe on a folder nobody has vetted: no program named by the repository's own config runs.
+/// Status would run its `filter.<name>.clean` and `.process` on changed files, so a repository
+/// that defines one fails `UnsafeConfig` (that includes `git lfs install --local`); the user's own
+/// filters are fine. Submodules have a config of their own, so changes in them are not reported.
 pub fn git_status(root: str) -> GitStatus
     needs { std.sys.Process, std.sys.Env }
     fails { GitError }
 {
-    let cmd = std.sys.command("git")
-    for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", root.clone(), "status", "--porcelain=v2", "--branch", "-z"] {
-        std.sys.arg(mut cmd, a)
+    let config = git_run(root, ["config", "--list", "--show-scope", "--name-only", "-z"])?
+    if git_config_is_unsafe(config) { fail GitError.UnsafeConfig }
+    parse_status(git_run(root, ["status", "--porcelain=v2", "--branch", "-z", "--ignore-submodules=all"])?)?
+}
+
+/// Whether "<scope> NUL <key> NUL ..." has a filter program from anywhere but the user's config.
+/// git-lfs, itself a filter, runs the `lfs.extension.<name>.clean` it finds.
+priv fn git_config_is_unsafe(config: str) -> bool {
+    let fields = config.split("\0")
+    for i in 0..fields.len() / 2 {
+        let scope = fields[2 * i]
+        let key = fields[2 * i + 1]
+        if scope == "system" || scope == "global" || scope == "command" { continue }
+        if (key.starts_with("filter.") || key.starts_with("lfs.extension."))
+            && (key.ends_with(".clean") || key.ends_with(".process")) { return true }
     }
+    false
+}
+
+/// Runs git in `root` and returns its output.
+priv fn git_run(root: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { GitError } {
+    let cmd = std.sys.command("git")
+    // Both options also keep config from naming a program: core.fsmonitor directly, and
+    // core.hooksPath through the hook that runs when status refreshes the index.
+    for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", root.clone()] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    let env = ["$k=$v" for (k, v) in std.sys.Env.vars() if k != "LC_ALL" && k != "GIT_ALLOW_PROTOCOL"]
     // Git exits with 128 for every fatal error, so only the message tells them apart, and it is
     // translated unless the locale is C.
-    let env = ["$k=$v" for (k, v) in std.sys.Env.vars() if k != "LC_ALL"]
     env.push("LC_ALL=C")
+    // Allows no protocol. A partial clone fetches missing objects during status, and its config
+    // can make that run anything (core.sshCommand, remote.<name>.uploadpack, ext:: URLs).
+    env.push("GIT_ALLOW_PROTOCOL=")
     cmd.env = .Some(env)
 
     let out = try { std.sys.Process.run_status(cmd)? } catch {
@@ -78,7 +105,7 @@ pub fn git_status(root: str) -> GitStatus
     }
     match out.status {
         .Code(code) => {
-            if code == 0 { return parse_status(out.stdout)? }
+            if code == 0 { return out.stdout }
             if out.stderr.contains("fatal: not a git repository") { fail GitError.NotRepository }
             let said = out.stderr.trim()
             fail GitError.Failed { message: if said.is_empty() { "git exited with code $code" } else { said } }
@@ -271,8 +298,9 @@ priv fn git_bad_at(raw: str) -> Option<u64> {
 // Answers every command with `out`, or with exit code 99 if it is not the expected git call.
 priv layer GitFake(out: std.sys.Output): std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        let args: Vec<str> = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", "/some dir; x", "status", "--porcelain=v2", "--branch", "-z"]
-        let env: Vec<str> = ["LANG=de_DE.UTF-8", "LC_ALL=C"]
+        let args: Vec<str> = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", "/some dir; x", "status", "--porcelain=v2", "--branch", "-z", "--ignore-submodules=all"]
+        let env: Vec<str> = ["LANG=de_DE.UTF-8", "LC_ALL=C", "GIT_ALLOW_PROTOCOL="]
+        if cmd.args.contains("config") { return std.sys.Output { status: .Code(0), stdout: "", stderr: "" } }
         if cmd.program == "git" && cmd.args == args && cmd.env == .Some(env) { return out.clone() }
         std.sys.Output { status: .Code(99), stdout: "", stderr: "unexpected command" }
     }
@@ -431,6 +459,7 @@ test "git_status passes arguments and tells failures apart" {
     provide { std.sys.Process.Test, std.sys.Env.Test } {
         std.sys.Env.Test.set("LANG", "de_DE.UTF-8")
         std.sys.Env.Test.set("LC_ALL", "de_DE.UTF-8")
+        std.sys.Env.Test.set("GIT_ALLOW_PROTOCOL", "ext")
         assert git_status_given(.Code(0), git_fixture_upstream(), "")?.ahead == 2
 
         // The messages are git 2.43.0's.
@@ -456,4 +485,109 @@ test "git_status when git cannot be started" {
         assert git_status_error(.NotFound) == "${GitError.GitMissing}"
         assert git_status_error(.Denied).contains("could not run git")
     }
+}
+
+// ---- Real git, in temporary repositories.
+
+/// Runs a shell script in `t`, with git free of the developer's own config.
+priv fn git_sandbox(t: std.r#test.TempDir, script: str)
+    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero }
+{
+    let cmd = std.sys.command("sh")
+    for a in ["-ec", script.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.cwd = t.path()
+    let env = ["$k=$v" for (k, v) in std.sys.Env.vars() if !k.starts_with("GIT_")]
+    for v in ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t"] {
+        env.push(v.clone())
+    }
+    cmd.env = .Some(env)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn git_status_text(root: str) -> str needs { std.sys.Process, std.sys.Env } {
+    try { "${git_status(root)?}" } catch { e => "$e" }
+}
+
+test "real repositories" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        assert git_status_text(t.path()) == "${GitError.NotRepository}"
+
+        git_sandbox(t, "git init -q -b main empty; git init -q -b main work; cd work; seq 9 > old; seq 20 30 > both; git add .; git commit -qm x")?
+        let s = git_status(t.join("empty")?)?
+        assert s.branch == .Some("main")
+        assert s.commit == .None
+        assert s.entries.is_empty()
+
+        let work = t.join("work")?
+        let s = git_status(work)?
+        assert s.commit is .Some(_)
+        assert s.entries.is_empty()
+
+        git_sandbox(t, "cd work; mkdir sub; git mv old 'sub/né w.txt'; echo 1 >> both; git add both; echo 2 >> both; echo x > ' 日 本.txt'")?
+        let want: Vec<GitEntry> = [
+            git_entry("both", .Modified, .Modified),
+            GitEntry { path: "sub/né w.txt", orig_path: .Some("old"), index: .Renamed, worktree: .Unmodified },
+            git_entry(" 日 本.txt", .Unmodified, .Untracked),
+        ]
+        assert git_status(t.join("work/sub")?)?.entries == want
+
+        git_sandbox(t, "cd work; git checkout -q --detach")?
+        let s = git_status(work)?
+        assert s.branch == .None
+        assert s.commit is .Some(_)
+    }
+}
+
+// Every planted program is `evil`, which leaves the file `ran` behind.
+test "a repository cannot make status run a program" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        git_sandbox(t, r#"
+            printf '#!/bin/sh\ntouch "%s/ran"\n' "$PWD" > evil; chmod +x evil
+            repo() {
+                git init -q "$1"; seq 50 > "$1/a"; git -C "$1" add a; git -C "$1" commit -qm x
+                echo '* filter=x' > "$1/.gitattributes"; touch -t 200101010000 "$1/a"
+            }
+            repo clean; git -C clean config filter.x.clean "$PWD/evil"
+            repo process; git -C process config filter.x.process "$PWD/evil"
+            repo include; git -C include config include.path inc
+            git config -f include/.git/inc filter.x.clean "$PWD/evil"
+            repo worktree; git -C worktree config extensions.worktreeConfig true
+            git -C worktree config --worktree filter.x.clean "$PWD/evil"
+
+            repo hook; mkdir hooks; cp evil hooks/post-index-change
+            git -C hook config core.hooksPath "$PWD/hooks"; git -C hook config core.fsmonitor "$PWD/evil"
+
+            repo inner; repo outer; git -C outer -c protocol.file.allow=always submodule --quiet add "$PWD/inner" sub
+            git -C outer commit -qm sub; echo '* filter=x' > outer/sub/.gitattributes
+            touch -t 200101010000 outer/sub/a; git -C outer/sub config filter.x.clean "$PWD/evil"
+
+            # A rename whose old content is missing, so git wants to fetch it.
+            repo partial; rm partial/.gitattributes; cd partial
+            blob=$(git rev-parse HEAD:a | sed 's|^..|&/|'); git mv a b; echo z >> b; git add b
+            mv ".git/objects/$blob" ../blob
+            git config remote.o.promisor true; git config extensions.partialClone o
+            git config core.repositoryformatversion 1
+            git config remote.o.url ssh://localhost/x; git config core.sshCommand "$PWD/../evil"
+        "#)?
+        for name in ["clean", "process", "include", "worktree"] {
+            let result = git_status_text(t.join(name)?)
+            assert !std.sys.Fs.exists(t.join("ran")?)?
+            assert result == "${GitError.UnsafeConfig}"
+        }
+        for name in ["hook", "outer", "partial"] {
+            assert git_status_text(t.join(name)?) != "${GitError.UnsafeConfig}"
+            assert !std.sys.Fs.exists(t.join("ran")?)?
+        }
+    }
+}
+
+test "only filters from outside the user's config are unsafe" {
+    assert !git_config_is_unsafe("")
+    assert !git_config_is_unsafe("system\0filter.lfs.clean\0global\0filter.a.process\0command\0filter.b.clean\0local\0filter.lfs.required\0")
+    assert git_config_is_unsafe("global\0user.name\0local\0filter.a\nb.clean\0")
+    assert git_config_is_unsafe("worktree\0lfs.extension.a.clean\0")
 }

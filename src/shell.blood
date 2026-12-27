@@ -1,0 +1,1074 @@
+namespace bloodcode.shell
+
+// The window's contents: what is on screen (`App`), what each message changes (`App.update`) and how
+// it is drawn (`draw`). Anything that needs the window, the terminal or the chat worker is returned
+// as an `Act` for `main` to carry out, so all of this runs in tests without a window.
+//
+// Text is drawn on a grid of monospaced cells. A "cell" is a column of that grid: a tab fills up to
+// four and a wide character two, so cells differ from both bytes and characters.
+
+pub const LINE_H: f32 = 19.0
+pub const CODE_PT: f32 = 13.0
+priv const ROW_H: f32 = 22.0
+priv const TABS_H: f32 = 32.0
+priv const BAR_H: f32 = 24.0
+priv const SIDE_W: f32 = 250.0
+priv const CHAT_W: f32 = 360.0
+priv const TERM_H: f32 = 240.0
+priv const PAD: f32 = 10.0
+priv const TAB_CELLS: u64 = 4
+/// Lines moved by one notch of the mouse wheel.
+priv const WHEEL_LINES: f32 = 3.0
+priv const SEARCH_LIMIT: u64 = 2000
+/// The largest text sent along with a question.
+priv const ATTACH_BYTES: u64 = 400000
+
+@derive(Copy, Eq, Show)
+pub enum Side { Files, Search }
+
+@derive(Copy, Eq, Show)
+pub enum Pane { Editor, Terminal, Search, Chat }
+
+pub enum Msg {
+    Key { key: ui.KeyIn, mods: ui.Mods },
+    Text { text: str },
+    Press { x: f32, y: f32, clicks: u32, shift: bool },
+    Drag { x: f32, y: f32 },
+    Release,
+    Wheel { dy: f32, dx: f32, precise: bool },
+    Tree { y: f32 },
+    SideWheel { dy: f32, precise: bool },
+    Hit { y: f32 },
+    ShowTab { tab: u64 },
+    CloseTab { tab: u64 },
+    CloseActive,
+    NextTab,
+    Save,
+    Undo,
+    Redo,
+    Copy,
+    Cut,
+    Paste,
+    ShowSide { side: Side },
+    Query { text: str },
+    RunSearch,
+    ToggleTerm,
+    TermKey { key: ui.KeyIn, mods: ui.Mods },
+    TermText { text: str },
+    TermWheel { dy: f32, precise: bool },
+    TermPress,
+    TermReady,
+    ToggleChat,
+    Draft { text: str },
+    Ask,
+    StopChat,
+    NewChat,
+    ChatTick,
+    Resized { info: ui.WindowInfo },
+    Discard,
+    KeepOpen,
+    Quit,
+}
+
+/// Work for `main`.
+pub enum Act {
+    Copy { text: str },
+    Paste { pane: Pane },
+    Focus { pane: Pane },
+    OpenTerm,
+    TermKey { key: ui.KeyIn, mods: ui.Mods },
+    TermText { text: str },
+    TermScroll { lines: i64 },
+    TermPump,
+    TermResize,
+    Ask { question: str, context: Option<bloodcode.agent.ChatContext> },
+    StopChat,
+    NewChat,
+    ChatPoll,
+    Quit,
+}
+
+/// What to do once the user agrees to lose unsaved changes.
+@derive(Copy, Eq)
+pub enum Confirm { CloseTab(u64), Quit }
+
+/// A message of the chat as drawn, without the file attached to it.
+pub struct ChatLine { pub mine: bool, pub text: str }
+
+pub struct App {
+    pub root: str,
+    tree: bloodcode.files.Tree,
+    pub editor: bloodcode.editor.Editor,
+    /// The visible lines of the active tab, as last drawn.
+    lines: Vec<bloodcode.editor.ViewLine>,
+    git: Option<bloodcode.git.GitStatus>,
+    /// Shown when there is no status.
+    git_note: str,
+    side: Side,
+    side_top: u64,
+    query: str,
+    found: Option<bloodcode.files.SearchResult>,
+    pub term_open: bool,
+    pub term_rows: Vec<bloodcode.term.TermRow>,
+    pub term_cursor: Option<(u64, u64)>,
+    pub chat_open: bool,
+    draft: str,
+    pub chat: Vec<ChatLine>,
+    pub chat_status: bloodcode.agent.ChatStatus,
+    /// A message for the status bar, until the next key or click.
+    pub notice: str,
+    confirm: Option<Confirm>,
+    focus: Pane,
+    /// The mouse button is down in the editor.
+    dragging: bool,
+    /// All zero until the window is up.
+    info: ui.WindowInfo,
+    /// Width of one cell in points, measured by `main`.
+    pub cell_w: f32,
+    /// Part of a line scrolled so far, from smooth scrolling devices.
+    wheel: f32,
+}
+
+pub fn App.new(root: str) -> App needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let a = App {
+        root: root.clone(), tree: bloodcode.files.Tree.open(root), editor: bloodcode.editor.Editor.new(), lines: [],
+        git: .None, git_note: "", side: .Files, side_top: 0, query: "", found: .None,
+        term_open: false, term_rows: [], term_cursor: .None,
+        chat_open: false, draft: "", chat: [], chat_status: .Idle,
+        notice: "", confirm: .None, focus: .Editor, dragging: false, info: ui.WindowInfo {}, cell_w: 8.0, wheel: 0.0,
+    }
+    a.read_git()
+    a
+}
+
+// ---- Geometry ----
+
+priv fn sh_count(space: f32, unit: f32) -> u64 { if space >= unit { (space / unit).to_u64() } else { 1 } }
+
+priv fn App.center_w(a: App) -> f32 { a.info.w - SIDE_W - (if a.chat_open { CHAT_W } else { 0.0 }) }
+
+pub fn App.editor_rows(a: App) -> u64 {
+    sh_count(a.info.h - TABS_H - BAR_H - (if a.term_open { TERM_H } else { 0.0 }), LINE_H)
+}
+
+/// Rows and columns of the terminal.
+pub fn App.term_size(a: App) -> (u64, u64) {
+    (sh_count(TERM_H - PAD, LINE_H), sh_count(a.center_w() - 2.0 * PAD, a.cell_w))
+}
+
+priv fn App.side_rows(a: App) -> u64 { sh_count(a.info.h - TABS_H - BAR_H - (if a.side == .Search { TABS_H } else { 0.0 }), ROW_H) }
+
+/// Width of the line numbers, in points.
+priv fn App.gutter(a: App) -> f32 {
+    let digits = if a.has_tab() { "${a.editor.tabs[a.editor.active].line_count()}".len() } else { 1 }
+    (std.num.max(digits, 3) + 3).to_f32() * a.cell_w
+}
+
+priv fn App.editor_cells(a: App) -> u64 { sh_count(a.center_w() - a.gutter() - PAD, a.cell_w) }
+
+// ---- Cells ----
+
+priv fn sh_char_bytes(c: u32) -> u64 { if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 } }
+
+priv fn sh_char_cells(c: u32, at: u64) -> u64 {
+    if c == 9 { TAB_CELLS - at % TAB_CELLS } else { std.text.char_width(std.text.Char(c)) }
+}
+
+/// The cell where byte `end` of `text` starts.
+priv fn sh_cell_of(text: str, end: u64) -> u64 {
+    let at = 0u64
+    let cell = 0u64
+    for c in text.chars() {
+        if at >= end { break }
+        at += sh_char_bytes(c)
+        cell += sh_char_cells(c, cell)
+    }
+    cell
+}
+
+/// The character boundary nearest to `x` cells into `text`, counted in characters.
+priv fn sh_col_at(text: str, x: f32) -> u64 {
+    let col = 0u64
+    let cell = 0u64
+    for c in text.chars() {
+        let w = sh_char_cells(c, cell)
+        if x < cell.to_f32() + w.to_f32() / 2.0 { break }
+        cell += w
+        col += 1
+    }
+    col
+}
+
+// ---- Update ----
+
+pub fn App.has_tab(a: App) -> bool { a.editor.tabs.len() > 0 }
+
+/// Carries out `msg` and returns what `main` still has to do.
+pub fn App.update(mut a: App, move msg: Msg) -> Vec<Act> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let acts: Vec<Act> = []
+    // While the question is open only its answers count.
+    if a.confirm is .Some(_) {
+        match msg { .Discard | .KeepOpen | .Resized { .. } | .TermReady | .ChatTick => {}, _ => { return acts } }
+    }
+    let quiet = match msg { .Resized { .. } | .TermReady | .ChatTick | .Wheel { .. } => true, _ => false }
+    if !quiet { a.notice = "" }
+    match move msg {
+        .Key { key, mods } => a.editor_key(key, mods),
+        .Text { text } => {
+            if a.has_tab() {
+                a.editor.tabs[a.editor.active].type_text(text)
+                a.follow_caret()
+            }
+        },
+        .Press { x, y, clicks, shift } => {
+            a.focus = .Editor
+            a.dragging = true
+            acts.push(.Focus { pane: .Editor })
+            a.point(x, y, shift)
+            if clicks == 2 { a.select_word() }
+        },
+        .Drag { x, y } => a.point(x, y, true),
+        .Release => a.dragging = false,
+        .Wheel { dy, dx, precise } => {
+            if a.has_tab() {
+                let i = a.editor.active
+                let last = a.editor.tabs[i].line_count() - 1
+                let by = a.wheel_lines(dy, precise, LINE_H)
+                a.editor.tabs[i].top = sh_moved(a.editor.tabs[i].top, by, last)
+                a.editor.tabs[i].left = sh_moved(a.editor.tabs[i].left, (dx / a.cell_w).to_i64(), bloodcode.editor.EDITOR_LINE_BYTES)
+            }
+        },
+        .Tree { y } => {
+            let row = a.side_top + sh_count_down(y, ROW_H)
+            for r in a.tree.rows(row, 1) {
+                if r.is_dir { a.tree.toggle(row) } else { a.open_file(r.path) }
+                if !r.is_dir { acts.push(.Focus { pane: .Editor }) }
+            }
+        },
+        .SideWheel { dy, precise } => {
+            let rows = match a.found {
+                .Some(f) if a.side == .Search => f.hits.len(),
+                _ => a.tree.row_count(),
+            }
+            let last = rows - std.num.min(rows, a.side_rows())
+            a.side_top = sh_moved(a.side_top, a.wheel_lines(dy, precise, ROW_H), last)
+        },
+        .Hit { y } => {
+            let n = a.side_top + sh_count_down(y, ROW_H)
+            let hit = match a.found {
+                .Some(f) if n < f.hits.len() => f.hits[n].clone(),
+                _ => { return acts },
+            }
+            if a.open_file(hit.path) {
+                a.editor.tabs[a.editor.active].select_hit(hit.line, hit.col, a.query.len())
+                a.center_caret()
+                acts.push(.Focus { pane: .Editor })
+            }
+        },
+        .ShowTab { tab } => {
+            if tab < a.editor.tabs.len() { a.editor.active = tab }
+            acts.push(.Focus { pane: .Editor })
+        },
+        .NextTab => {
+            if a.has_tab() { a.editor.active = (a.editor.active + 1) % a.editor.tabs.len() }
+        },
+        .CloseTab { tab } => a.close_tab(tab),
+        .CloseActive => a.close_tab(a.editor.active),
+        .Save => a.save(),
+        .Undo => {
+            if a.has_tab() { a.editor.tabs[a.editor.active].undo(); a.follow_caret() }
+        },
+        .Redo => {
+            if a.has_tab() { a.editor.tabs[a.editor.active].redo(); a.follow_caret() }
+        },
+        .Copy => {
+            if a.has_selection() { acts.push(.Copy { text: a.editor.tabs[a.editor.active].selected_text() }) }
+        },
+        .Cut => {
+            if a.has_selection() {
+                acts.push(.Copy { text: a.editor.tabs[a.editor.active].selected_text() })
+                a.editor.tabs[a.editor.active].backspace()
+                a.follow_caret()
+            }
+        },
+        .Paste => acts.push(.Paste { pane: a.focus }),
+        .ShowSide { side } => {
+            a.side = side
+            a.side_top = 0
+            if side == .Search { a.focus = .Search; acts.push(.Focus { pane: .Search }) }
+        },
+        .Query { text } => { a.focus = .Search; a.query = move text },
+        .RunSearch => {
+            a.side_top = 0
+            if a.query.is_empty() { a.found = .None } else {
+                a.found = .Some(bloodcode.files.find_in_files(a.root, a.query, SEARCH_LIMIT))
+            }
+        },
+        .ToggleTerm => {
+            a.term_open = !a.term_open
+            a.focus = if a.term_open { .Terminal } else { .Editor }
+            if a.term_open { acts.push(.OpenTerm) }
+            acts.push(.Focus { pane: a.focus })
+        },
+        .TermKey { key, mods } => { a.focus = .Terminal; acts.push(.TermKey { key, mods }) },
+        .TermText { text } => { a.focus = .Terminal; acts.push(.TermText { text: move text }) },
+        .TermWheel { dy, precise } => {
+            let by = a.wheel_lines(dy, precise, LINE_H)
+            if by != 0 { acts.push(.TermScroll { lines: by }) }
+        },
+        .TermPress => a.focus = .Terminal,
+        .TermReady => acts.push(.TermPump),
+        .ToggleChat => {
+            a.chat_open = !a.chat_open
+            a.focus = if a.chat_open { .Chat } else { .Editor }
+            acts.push(.Focus { pane: a.focus })
+            if a.term_open { acts.push(.TermResize) }
+        },
+        .Draft { text } => { a.focus = .Chat; a.draft = move text },
+        .Ask => {
+            if !a.draft.trim().is_empty() && !(a.chat_status is .Streaming) {
+                let size = if a.has_selection() { a.editor.tabs[a.editor.active].selected_text().len() } else if a.has_tab() { a.editor.tabs[a.editor.active].buffer.len() } else { 0 }
+                if size > ATTACH_BYTES {
+                    a.notice = "Too much text to send with a question. Select the part you mean."
+                } else {
+                    acts.push(.Ask { question: std.mem.take(mut a.draft), context: a.chat_context() })
+                }
+            }
+        },
+        .StopChat => acts.push(.StopChat),
+        .NewChat => acts.push(.NewChat),
+        .ChatTick => acts.push(.ChatPoll),
+        .Resized { info } => {
+            // Files may have changed while another program was in front.
+            if info.focused && !a.info.focused { a.read_git() }
+            if a.info.w == 0.0 { acts.push(.Focus { pane: a.focus }) }
+            let resized = info.w != a.info.w || info.h != a.info.h
+            a.info = info
+            if resized && a.term_open { acts.push(.TermResize) }
+        },
+        .Discard => {
+            match a.confirm {
+                .Some(.CloseTab(tab)) => a.editor.close(tab),
+                .Some(.Quit) => acts.push(.Quit),
+                .None => {},
+            }
+            a.confirm = .None
+        },
+        .KeepOpen => a.confirm = .None,
+        .Quit => {
+            if a.editor.tabs.any({ t => t.is_dirty() }) { a.confirm = .Some(.Quit) } else { acts.push(.Quit) }
+        },
+    }
+    a.lines = if a.has_tab() {
+        let rows = a.editor_rows()
+        a.editor.tabs[a.editor.active].view(a.editor.tabs[a.editor.active].top, rows + 1)
+    } else { [] }
+    acts
+}
+
+priv fn sh_count_down(y: f32, unit: f32) -> u64 { if y > 0.0 { (y / unit).to_u64() } else { 0 } }
+
+priv fn sh_moved(at: u64, by: i64, last: u64) -> u64 {
+    let to = at.to_i64() + by
+    if to < 0 { 0 } else { std.num.min(to.to_u64(), last) }
+}
+
+/// Whole lines scrolled by a wheel event; the rest is kept for the next one.
+priv fn App.wheel_lines(mut a: App, dy: f32, precise: bool, unit: f32) -> i64 {
+    let moved = a.wheel + (if precise { dy / unit } else { dy * WHEEL_LINES })
+    let whole = moved.to_i64()
+    a.wheel = moved - whole.to_f32()
+    whole
+}
+
+priv fn App.has_selection(a: App) -> bool {
+    a.has_tab() && a.editor.tabs[a.editor.active].caret != a.editor.tabs[a.editor.active].anchor
+}
+
+/// Opens a file from disk; on failure says why and returns false.
+pub fn App.open_file(mut a: App, path: str) -> bool needs { std.sys.Fs } {
+    a.focus = .Editor
+    try {
+        a.editor.open(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => { a.notice = "Could not open ${sh_name(path)}: ${kind.message()}"; false },
+        std.Malformed { .. } => { a.notice = "${sh_name(path)} is not UTF-8 text, so it can't be edited here."; false },
+    }
+}
+
+/// Inserts clipboard text into the editor.
+pub fn App.paste(mut a: App, text: str) {
+    if a.has_tab() {
+        a.editor.tabs[a.editor.active].type_text(text)
+        a.follow_caret()
+        let rows = a.editor_rows()
+        a.lines = a.editor.tabs[a.editor.active].view(a.editor.tabs[a.editor.active].top, rows + 1)
+    }
+}
+
+/// Takes over what is new in the chat; only the last message shown can have changed.
+pub fn App.show_chat(mut a: App, messages: Vec<bloodcode.agent.ChatMessage>, status: bloodcode.agent.ChatStatus) {
+    a.chat.truncate(messages.len())
+    if a.chat.len() > 0 {
+        let last = a.chat.len() - 1
+        a.chat[last] = sh_chat_line(messages[last])
+    }
+    for i in a.chat.len()..messages.len() { a.chat.push(sh_chat_line(messages[i])) }
+    a.chat_status = status.clone()
+}
+
+priv fn sh_chat_line(m: bloodcode.agent.ChatMessage) -> ChatLine { ChatLine { mine: m.role == .User, text: m.text.clone() } }
+
+/// The shell has ended: puts the terminal away.
+pub fn App.end_terminal(mut a: App) {
+    a.term_open = false
+    a.term_rows = []
+    a.term_cursor = .None
+    if a.focus == .Terminal { a.focus = .Editor }
+}
+
+/// Gives back a question that could not be sent.
+pub fn App.return_draft(mut a: App, question: str) { if a.draft.is_empty() { a.draft = question.clone() } }
+
+priv fn App.save(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !a.has_tab() { return }
+    let i = a.editor.active
+    try { a.editor.save(i)? } catch {
+        std.sys.IoError { kind, .. } => {
+            a.notice = "Not saved: ${kind.message()}"
+            return
+        },
+    }
+    a.notice = "Saved ${sh_name(a.editor.tabs[i].path)}"
+    a.read_git()
+}
+
+priv fn App.close_tab(mut a: App, tab: u64) {
+    if tab >= a.editor.tabs.len() { return }
+    if a.editor.tabs[tab].is_dirty() { a.confirm = .Some(.CloseTab(tab)) } else { a.editor.close(tab) }
+}
+
+priv fn App.read_git(mut a: App) needs { std.sys.Process, std.sys.Env } {
+    a.git_note = "No git"
+    a.git = try { Option<bloodcode.git.GitStatus>.Some(bloodcode.git.git_status(a.root)?) } catch {
+        bloodcode.git.GitError.NotRepository | bloodcode.git.GitError.GitMissing => .None,
+        bloodcode.git.GitError.UnsafeConfig => {
+            a.git_note = "Git is off: this repository's config runs its own programs"
+            .None
+        },
+        e => { a.git_note = "Git status failed: $e"; .None },
+    }
+}
+
+/// The active file, or only the selected part of it.
+priv fn App.chat_context(a: App) -> Option<bloodcode.agent.ChatContext> {
+    if !a.has_tab() { return .None }
+    let text = if a.has_selection() { a.editor.tabs[a.editor.active].selected_text() } else { a.editor.tabs[a.editor.active].text() }
+    .Some(bloodcode.agent.ChatContext { path: a.editor.tabs[a.editor.active].path.clone(), text })
+}
+
+priv fn App.editor_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) {
+    if !a.has_tab() { return }
+    let i = a.editor.active
+    let rows = a.editor_rows()
+    let word = mods.ctrl || mods.cmd
+    match key {
+        .Left => a.editor.tabs[i].move_caret(.Left, mods.shift),
+        .Right => a.editor.tabs[i].move_caret(.Right, mods.shift),
+        .Up => a.editor.tabs[i].move_caret(.Up, mods.shift),
+        .Down => a.editor.tabs[i].move_caret(.Down, mods.shift),
+        .Home => a.editor.tabs[i].move_caret(if word { .FileStart } else { .LineStart }, mods.shift),
+        .End => a.editor.tabs[i].move_caret(if word { .FileEnd } else { .LineEnd }, mods.shift),
+        .PageUp | .PageDown => {
+            let down = key == .PageDown
+            for _ in 0..rows { a.editor.tabs[i].move_caret(if down { .Down } else { .Up }, mods.shift) }
+        },
+        .Enter => a.editor.tabs[i].type_newline(),
+        .Backspace => a.editor.tabs[i].backspace(),
+        .Delete => a.editor.tabs[i].delete_forward(),
+        .Tab => a.editor.tabs[i].type_text("    "),
+        .Space => a.editor.tabs[i].type_text(" "),
+        .Char { ch } if ch == 97 && word => {
+            a.editor.tabs[i].move_caret(.FileStart, false)
+            a.editor.tabs[i].move_caret(.FileEnd, true)
+            return
+        },
+        _ => { return },
+    }
+    a.follow_caret()
+}
+
+/// Moves the caret to a point in the editor.
+priv fn App.point(mut a: App, x: f32, y: f32, select: bool) {
+    if !a.has_tab() { return }
+    let i = a.editor.active
+    let line = a.editor.tabs[i].top + sh_count_down(y, LINE_H)
+    let col = 0u64
+    for l in a.editor.tabs[i].view(line, 1) {
+        col = sh_col_at(l.text, (x - a.gutter()) / a.cell_w + a.editor.tabs[i].left.to_f32())
+    }
+    a.editor.tabs[i].go_to(line, col, select)
+    // Dragging past an edge scrolls.
+    if select { a.follow_caret() }
+}
+
+priv fn sh_is_word(b: u8) -> bool { b >= 128 || b == 95 || b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 }
+
+priv fn App.select_word(mut a: App) {
+    if !a.has_tab() { return }
+    let i = a.editor.active
+    let (line, col) = a.editor.tabs[i].caret_line_col()
+    for l in a.editor.tabs[i].view(line, 1) {
+        let at = 0u64
+        let n = 0u64
+        for c in l.text.chars() {
+            if n == col { break }
+            at += sh_char_bytes(c)
+            n += 1
+        }
+        let from = at
+        let to = at
+        while from > 0 && sh_is_word(l.text.byte(from - 1)) { from -= 1 }
+        while to < l.text.len() && sh_is_word(l.text.byte(to)) { to += 1 }
+        a.editor.tabs[i].select_hit(line, from, to - from)
+    }
+}
+
+/// Scrolls just enough to show the caret.
+priv fn App.follow_caret(mut a: App) {
+    let i = a.editor.active
+    let (line, _) = a.editor.tabs[i].caret_line_col()
+    let rows = a.editor_rows()
+    if line < a.editor.tabs[i].top { a.editor.tabs[i].top = line }
+    if line >= a.editor.tabs[i].top + rows { a.editor.tabs[i].top = line + 1 - rows }
+    let cell = a.editor.tabs[i].caret_cell()
+    let cells = a.editor_cells()
+    if cell < a.editor.tabs[i].left { a.editor.tabs[i].left = cell }
+    if cell >= a.editor.tabs[i].left + cells { a.editor.tabs[i].left = cell + 1 - cells }
+}
+
+priv fn App.center_caret(mut a: App) {
+    let i = a.editor.active
+    let (line, _) = a.editor.tabs[i].caret_line_col()
+    a.editor.tabs[i].top = line - std.num.min(line, a.editor_rows() / 2)
+    a.follow_caret()
+}
+
+/// The cell the caret stands in.
+priv fn bloodcode.editor.Tab.caret_cell(t: bloodcode.editor.Tab) -> u64 {
+    let before = t.text_before_caret()
+    sh_cell_of(before, before.len())
+}
+
+priv fn sh_name(path: str) -> str {
+    match path.rsplit_once("/") catch { std.NotFound {} => return path.clone() } { p => p.after.clone() }
+}
+
+// ---- Drawing ----
+
+priv fn sh_rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv const SH_BG: u32 = 0x1e1f22
+priv const SH_PANEL: u32 = 0x18191b
+priv const SH_LINE: u32 = 0x2c2e33
+priv const SH_TEXT: u32 = 0xd4d4d8
+priv const SH_MUTED: u32 = 0x8b8d94
+priv const SH_SELECT: u32 = 0x2f4b7c
+priv const SH_ACCENT: u32 = 0xe5484d
+priv const SH_WARN: u32 = 0xd9a13b
+priv const SH_ADDED: u32 = 0x6cc070
+
+priv fn sh_ink(kind: bloodcode.highlight.TokenKind) -> u32 {
+    match kind {
+        .Text => SH_TEXT,
+        .Keyword => 0xc792ea,
+        .Type => 0x6cc7d9,
+        .String => 0xa5d08a,
+        .Number => 0xe8a36c,
+        .Comment => 0x7d808a,
+        .Function => 0x82aaff,
+        .Operator => 0xa9b1c2,
+    }
+}
+
+/// The Ctrl key as the toolkit reports it.
+priv fn sh_ctrl() -> ui.Mods { if std.os.target_os() == 1 { ui.Mods { ctrl: true } } else { ui.Mods { cmd: true } } }
+
+priv fn sh_mono() -> ui.Font { ui.Font.sized(CODE_PT, ui.FACE_MONO) }
+priv fn sh_sans() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+
+priv fn sh_box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, ink: u32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: sh_rgb(ink) })
+}
+
+/// One line of text whose top is at `y`.
+priv fn sh_write(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, text: str, ink: u32, font: ui.Font) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y, w, h }, color: sh_rgb(ink), font })
+}
+
+/// Draws `text` on the cell grid from cell `at`, showing cells `left..left + cells` at `x`.
+/// Characters outside ASCII are placed one by one, because a fallback font may have other widths.
+/// Returns the cell after the text.
+priv fn sh_grid(mut v: ui.View<Msg>, a: App, x: f32, y: f32, left: u64, cells: u64, text: str, at: u64, ink: u32) -> u64 {
+    let run = 0u64       // the bytes from `run` to `byte` are not drawn yet
+    let run_cell = at
+    let byte = 0u64
+    let cell = at
+    for c in text.chars() {
+        let next = byte + sh_char_bytes(c)
+        let w = sh_char_cells(c, cell)
+        let alone = c == 9 || c >= 128 && w > 0
+        if alone || cell < left || cell >= left + cells {
+            sh_run(mut v, a, x, y, left, text[run..byte], run_cell, ink)
+            if c >= 128 && cell >= left && cell < left + cells { sh_run(mut v, a, x, y, left, text[byte..next], cell, ink) }
+            run = next
+            run_cell = cell + w
+        }
+        byte = next
+        cell += w
+    }
+    sh_run(mut v, a, x, y, left, text[run..byte], run_cell, ink)
+    cell
+}
+
+priv fn sh_run(mut v: ui.View<Msg>, a: App, x: f32, y: f32, left: u64, text: str, cell: u64, ink: u32) {
+    if text.is_empty() || cell < left { return }
+    let w = (text.len() + 2).to_f32() * a.cell_w * 2.0
+    sh_write(mut v, x + (cell - left).to_f32() * a.cell_w, y, w, LINE_H, text, ink, sh_mono())
+}
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    // The toolkit reports Ctrl as `cmd` everywhere but on macOS.
+    let cmd = ui.Mods { cmd: true }
+    let more = ui.Mods { shift: true, ..cmd }
+    let root = v.style(ui.Style { bg: .Some(sh_rgb(SH_BG)) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.key(.Char { ch: 115 }, cmd, .Save)
+        v.key(.Char { ch: 122 }, cmd, .Undo)
+        v.key(.Char { ch: 122 }, more, .Redo)
+        v.key(.Char { ch: 121 }, cmd, .Redo)
+        v.key(.Char { ch: 99 }, cmd, .Copy)
+        v.key(.Char { ch: 120 }, cmd, .Cut)
+        v.key(.Char { ch: 118 }, cmd, .Paste)
+        v.key(.Char { ch: 118 }, more, .Paste)
+        v.key(.Char { ch: 119 }, cmd, .CloseActive)
+        v.key(.Char { ch: 113 }, cmd, .Quit)
+        v.key(.Tab, sh_ctrl(), .NextTab)
+        v.key(.Char { ch: 96 }, cmd, .ToggleTerm)
+        v.key(.Char { ch: 106 }, cmd, .ToggleTerm)
+        v.key(.Char { ch: 108 }, cmd, .ToggleChat)
+        v.key(.Char { ch: 102 }, more, .ShowSide { side: .Search })
+        v.key(.Char { ch: 101 }, more, .ShowSide { side: .Files })
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            sh_side(a, mut v)
+            v.col("center", ui.Box { h: .Fill }) { mut v =>
+                sh_tabs(a, mut v)
+                sh_editor(a, mut v)
+                if a.term_open { sh_terminal(a, mut v) }
+            }
+            if a.chat_open { sh_chat(a, mut v) }
+        }
+        sh_bar(a, mut v)
+    }
+}
+
+/// The node that takes the keys for a pane.
+pub fn pane_id(pane: Pane) -> ui.Id {
+    let body = ui.key("root").child("body")
+    match pane {
+        .Editor => body.child("center").child("editor"),
+        .Terminal => body.child("center").child("terminal"),
+        .Search => body.child("side").child("query"),
+        .Chat => body.child("chat").child("draft"),
+    }
+}
+
+priv fn sh_flat(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if on { sh_rgb(SH_LINE) } else { ui.Color.clear() }), hover_bg: .Some(sh_rgb(SH_LINE)),
+        color: .Some(sh_rgb(if on { SH_TEXT } else { SH_MUTED })), font: sh_sans(), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0),
+    })
+}
+
+priv fn sh_side(a: App, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(sh_rgb(SH_PANEL)), clip_children: true })
+    let files = sh_flat(mut v, a.side == .Files)
+    let search = sh_flat(mut v, a.side == .Search)
+    v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, style: panel }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(TABS_H), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.button_styled("files", "Files", files, .ShowSide { side: .Files })
+            v.button_styled("search", "Search", search, .ShowSide { side: .Search })
+        }
+        if a.side == .Search {
+            v.field("query", "Search in files, then Enter", a.query, ui.FieldSpec { h: .Fixed(TABS_H - 2.0) }) { move s => .Query { text: move s } }
+            v.on_key(.Enter, ui.Mods {}, .RunSearch)
+        }
+        v.col("list", ui.Box { h: .Fill }) { mut v =>
+            if a.side == .Files { sh_tree(a, mut v) } else { sh_hits(a, mut v) }
+        }
+        let files_shown = a.side == .Files
+        v.on_input { move e =>
+            match e.kind {
+                .Down { button: .Left, .. } => .Send(if files_shown { .Tree { y: e.y } } else { .Hit { y: e.y } }),
+                .Wheel { dy, precise, .. } => .Send(.SideWheel { dy, precise }),
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+priv fn sh_tree(a: App, mut v: ui.View<Msg>) {
+    let y = 0.0f32
+    for r in a.tree.rows(a.side_top, a.side_rows() + 1) {
+        if a.has_tab() && a.editor.tabs[a.editor.active].path == r.path { sh_box(mut v, 0.0, y, SIDE_W, ROW_H, SH_LINE) }
+        let x = PAD + r.depth.to_f32() * 14.0
+        if r.is_dir { sh_write(mut v, x, y + 2.0, 14.0, ROW_H, if r.is_open { "▾" } else { "▸" }, SH_MUTED, sh_sans()) }
+        sh_write(mut v, x + 16.0, y + 2.0, SIDE_W * 2.0, ROW_H, r.name, sh_git_ink(a, r.path, r.is_dir), sh_sans())
+        y += ROW_H
+    }
+}
+
+/// The colour of a changed file. Only known when the open folder is the top of its repository,
+/// because git names files from there.
+priv fn sh_git_ink(a: App, path: str, is_dir: bool) -> u32 {
+    let prefix = "${a.root}/"
+    if a.git is .Some(g) && path.starts_with(prefix) {
+        let name = path[prefix.len()..path.len()]
+        for e in g.entries {
+            if e.path == name || is_dir && e.path == "$name/" {
+                return if e.worktree == .Untracked || e.index == .Added { SH_ADDED } else { SH_WARN }
+            }
+        }
+    }
+    SH_TEXT
+}
+
+priv fn sh_hits(a: App, mut v: ui.View<Msg>) {
+    let .Some(found) = a.found else { return }
+    if found.hits.is_empty() {
+        sh_write(mut v, PAD, 4.0, SIDE_W, ROW_H, "No matches", SH_MUTED, sh_sans())
+        return
+    }
+    let y = 0.0f32
+    for i in a.side_top..std.num.min(a.side_top + a.side_rows() + 1, found.hits.len()) {
+        let place = "${sh_name(found.hits[i].path)}:${found.hits[i].line + 1}  "
+        sh_write(mut v, PAD, y + 2.0, SIDE_W * 2.0, ROW_H, "$place${found.hits[i].text}", SH_TEXT, sh_sans())
+        y += ROW_H
+    }
+}
+
+priv fn sh_tabs(a: App, mut v: ui.View<Msg>) {
+    let strip = v.style(ui.Style { bg: .Some(sh_rgb(SH_PANEL)), clip_children: true })
+    v.row("tabs", ui.Box { h: .Fixed(TABS_H), gap: 2.0, align: .Center, style: strip, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        for i in 0..a.editor.tabs.len() {
+            let look = sh_flat(mut v, i == a.editor.active)
+            let mark = if a.editor.tabs[i].is_dirty() { " ●" } else { "" }
+            v.row_ix(i, ui.Box { w: .Hug, align: .Center }) { mut v =>
+                v.button_styled("tab", "${sh_name(a.editor.tabs[i].path)}$mark", look, .ShowTab { tab: i })
+                v.button_styled("close", "×", look, .CloseTab { tab: i })
+            }
+        }
+    }
+}
+
+priv fn sh_editor(a: App, mut v: ui.View<Msg>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col("editor", ui.Box { h: .Fill, style: clip }) { mut v =>
+        if a.has_tab() { sh_lines(a, mut v) } else { sh_welcome(mut v) }
+    }
+    let dragging = a.dragging
+    v.on_input { move e =>
+        let mods = e.mods
+        match e.kind {
+            .Text { text } => .Send(.Text { text: text.clone() }),
+            .Key { key, .. } => if sh_editor_takes(key, mods) { .Send(.Key { key, mods }) } else { .Pass },
+            .Down { button: .Left, clicks } => .Send(.Press { x: e.x, y: e.y, clicks, shift: mods.shift }),
+            .Move => if dragging { .Send(.Drag { x: e.x, y: e.y }) } else { .Pass },
+            .Up { .. } | .Cancel => if dragging { .Send(.Release) } else { .Pass },
+            .Wheel { dx, dy, precise } => .Send(.Wheel { dx, dy, precise }),
+            _ => .Pass,
+        }
+    }
+}
+
+/// Shortcuts are left to `draw`'s key list.
+priv fn sh_editor_takes(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Char { ch } => ch == 97 && (mods.ctrl || mods.cmd),
+        .Tab => mods == ui.Mods {},
+        .Escape | .F { .. } | .Hotkey { .. } | .Insert => false,
+        _ => true,
+    }
+}
+
+priv fn sh_welcome(mut v: ui.View<Msg>) {
+    let y = 40.0f32
+    for line in [
+        "BloodCode", "", "Click a file on the left to open it.", "",
+        "Ctrl+S  save        Ctrl+W  close tab     Ctrl+Tab  next tab",
+        "Ctrl+Shift+F  search in files             Ctrl+`  terminal",
+        "Ctrl+L  AI chat     Ctrl+Z  undo          Ctrl+Q  quit",
+    ] {
+        sh_write(mut v, 40.0, y, 800.0, LINE_H, line, SH_MUTED, sh_mono())
+        y += LINE_H + 4.0
+    }
+}
+
+priv fn sh_lines(a: App, mut v: ui.View<Msg>) {
+    let i = a.editor.active
+    let x = a.gutter()
+    let left = a.editor.tabs[i].left
+    let cells = a.editor_cells() + 1
+    let (caret_line, _) = a.editor.tabs[i].caret_line_col()
+    let y = 0.0f32
+    for l in a.lines {
+        if l.select_to > l.select_from {
+            let from = std.num.max(sh_cell_of(l.text, l.select_from), left)
+            let to = std.num.min(sh_cell_of(l.text, l.select_to), left + cells)
+            if to > from { sh_box(mut v, x + (from - left).to_f32() * a.cell_w, y, (to - from).to_f32() * a.cell_w, LINE_H, SH_SELECT) }
+        }
+        let number = "${l.number + 1}"
+        let ink = if l.number == caret_line { SH_TEXT } else { SH_MUTED }
+        sh_write(mut v, x - (number.len() + 2).to_f32() * a.cell_w, y, x, LINE_H, number, ink, sh_mono())
+        let at = 0u64
+        let cell = 0u64
+        for s in l.spans {
+            if s.start > at { cell = sh_grid(mut v, a, x, y, left, cells, l.text[at..s.start], cell, SH_TEXT) }
+            cell = sh_grid(mut v, a, x, y, left, cells, l.text[s.start..s.end], cell, sh_ink(s.kind))
+            at = s.end
+        }
+        let _ = sh_grid(mut v, a, x, y, left, cells, l.text[at..l.text.len()], cell, SH_TEXT)
+        if l.number == caret_line {
+            let at_cell = a.editor.tabs[i].caret_cell()
+            if at_cell >= left && at_cell < left + cells {
+                sh_box(mut v, x + (at_cell - left).to_f32() * a.cell_w - 1.0, y + 1.0, 2.0, LINE_H - 2.0, SH_ACCENT)
+            }
+        }
+        y += LINE_H
+    }
+}
+
+priv fn sh_terminal(a: App, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { bg: .Some(sh_rgb(SH_PANEL)), clip_children: true })
+    v.col("terminal", ui.Box { h: .Fixed(TERM_H), style: frame }) { mut v =>
+        sh_box(mut v, 0.0, 0.0, a.info.w, 1.0, SH_LINE)
+        let y = PAD / 2.0
+        let (_, cells) = a.term_size()
+        for row in a.term_rows {
+            for r in row.runs {
+                let x = PAD + r.col.to_f32() * a.cell_w
+                if r.bg is .Some(b) { sh_box(mut v, x, y, r.cols.to_f32() * a.cell_w, LINE_H, sh_pack(b)) }
+                let _ = sh_grid(mut v, a, PAD, y, 0, cells, r.text, r.col, sh_pack(r.fg))
+            }
+            y += LINE_H
+        }
+        if a.term_cursor is .Some((row, col)) {
+            sh_box(mut v, PAD + col.to_f32() * a.cell_w, PAD / 2.0 + row.to_f32() * LINE_H, 2.0, LINE_H, SH_ACCENT)
+        }
+    }
+    v.on_input { move e =>
+        let mods = e.mods
+        match e.kind {
+            .Text { text } => .Send(.TermText { text: text.clone() }),
+            .Key { key, .. } => if sh_term_takes(key, mods) { .Send(.TermKey { key, mods }) } else { .Pass },
+            .Down { button: .Left, .. } => .Send(.TermPress),
+            .Wheel { dy, precise, .. } => .Send(.TermWheel { dy, precise }),
+            _ => .Pass,
+        }
+    }
+}
+
+/// Everything goes to the shell except the keys that lead out of it.
+priv fn sh_term_takes(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Char { ch } => !mods.cmd || !(ch == 96 || mods.shift || std.os.target_os() == 1),
+        .Tab => mods != sh_ctrl(),
+        _ => true,
+    }
+}
+
+priv fn sh_pack(c: bloodcode.term.Rgb) -> u32 { c.r.to_u32() * 65536 + c.g.to_u32() * 256 + c.b.to_u32() }
+
+priv fn sh_chat(a: App, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(sh_rgb(SH_PANEL)), pad: ui.Insets.all(PAD) })
+    let muted = v.style(ui.Style { color: .Some(sh_rgb(SH_MUTED)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let plain = v.style(ui.Style { color: .Some(sh_rgb(SH_TEXT)), font: sh_sans() })
+    let warn = v.style(ui.Style { color: .Some(sh_rgb(SH_WARN)), font: sh_sans() })
+    let action = sh_flat(mut v, true)
+    let busy = a.chat_status is .Streaming
+    v.col("chat", ui.Box { w: .Fixed(CHAT_W), h: .Fill, gap: 8.0, style: panel }) { mut v =>
+        v.scroll("log", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            if a.chat.is_empty() {
+                v.text("hint", "Ask about the open file. It is sent to the Claude API with your question, or only the selected part if you select some.", muted)
+            }
+            // The newest exchange comes first, because the toolkit cannot scroll to an end that moves.
+            let end = a.chat.len()
+            loop {
+                let start = end
+                while start > 0 && (start == end || !a.chat[start].mine) { start -= 1 }
+                for i in start..end {
+                    v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("who", if a.chat[i].mine { "You" } else { "Claude" }, muted)
+                        v.text("said", a.chat[i].text, plain)
+                    }
+                }
+                if end == a.chat.len() {
+                    if a.chat_status is .Failed(why) { v.text("failed", why, warn) }
+                    if a.chat_status is .Stopped { v.text("stopped", "Stopped.", muted) }
+                }
+                if start == 0 { break }
+                end = start
+            }
+        }
+        v.field("draft", "Ask, then Enter", a.draft, ui.FieldSpec {}) { move s => .Draft { text: move s } }
+        v.on_key(.Enter, ui.Mods {}, .Ask)
+        if busy {
+            v.button_styled("stop", "Stop", action, .StopChat)
+        } else if !a.chat.is_empty() {
+            v.button_styled("new", "New chat", action, .NewChat)
+        }
+    }
+}
+
+priv fn sh_bar(a: App, mut v: ui.View<Msg>) {
+    let ask = !(a.confirm is .None)
+    let look = v.style(ui.Style { bg: .Some(sh_rgb(if ask { 0x5a3a12 } else { SH_LINE })) })
+    let small = v.style(ui.Style { color: .Some(sh_rgb(SH_TEXT)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let action = sh_flat(mut v, true)
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), gap: 16.0, align: .Center, style: look, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        if ask {
+            v.text("ask", "There are unsaved changes.", small)
+            v.button_styled("discard", "Discard them", action, .Discard)
+            v.button_styled("keep", "Keep editing", action, .KeepOpen)
+            return
+        }
+        v.text("git", sh_git_text(a), small)
+        v.text("notice", a.notice, small)
+        v.space()
+        if a.has_tab() {
+            let (line, col) = a.editor.tabs[a.editor.active].caret_line_col()
+            v.text("place", "Line ${line + 1}, column ${col + 1}", small)
+        }
+    }
+}
+
+priv fn sh_git_text(a: App) -> str {
+    let .Some(g) = a.git else { return a.git_note.clone() }
+    let branch = g.branch.clone() ?? "detached"
+    if g.entries.is_empty() { return branch }
+    "$branch, ${g.entries.len()} changed"
+}
+
+// ---- Tests ----
+
+/// A folder `r` with `r/a.txt` and `r/d/b.txt`, in a window of 800 by 600 points.
+priv fn sh_app() -> App needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("r/d")?
+    std.sys.write_text("r/a.txt", "one\ntwo needle\n")?
+    std.sys.write_text("r/d/b.txt", "needle\n")?
+    let a = App.new("r")
+    let _ = a.update(.Resized { info: ui.WindowInfo { w: 800.0, h: 600.0 } })
+    a
+}
+
+priv fn sh_has_quit(acts: Vec<Act>) -> bool { acts.any({ act => act is .Quit }) }
+
+test "cells account for tabs and wide characters" {
+    assert sh_cell_of("a\tb", 1) == 1
+    assert sh_cell_of("a\tb", 2) == 4
+    assert sh_cell_of("漢b", 3) == 2
+    assert sh_col_at("a\tb", 4.2) == 2
+    assert sh_col_at("漢b", 0.4) == 0
+    assert sh_col_at("漢b", 1.6) == 1
+    assert sh_col_at("ab", 99.0) == 2
+    assert sh_col_at("ab", -3.0) == 0
+}
+
+test "clicking the tree opens folders and files" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let a = sh_app()?
+        let _ = a.update(.Tree { y: ROW_H * 0.5 })
+        assert !a.has_tab()
+        let _ = a.update(.Tree { y: ROW_H * 1.5 })
+        assert a.editor.tabs[0].path == "r/d/b.txt"
+        assert a.lines.len() == 2
+        let _ = a.update(.Tree { y: ROW_H * 50.0 })
+        assert a.editor.tabs.len() == 1
+    }
+}
+
+test "a click puts the caret there and typing is shown and saved" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let a = sh_app()?
+        assert a.open_file("r/a.txt")
+        let _ = a.update(.Press { x: a.gutter() + a.cell_w * 3.2, y: LINE_H * 1.5, clicks: 1, shift: false })
+        let _ = a.update(.Text { text: "!" })
+        assert a.lines[1].text == "two! needle"
+        let _ = a.update(.Save)
+        assert std.sys.Fs.read_text("r/a.txt")? == "one\ntwo! needle\n"
+        assert !a.editor.tabs[0].is_dirty()
+    }
+}
+
+test "search opens the hit and selects it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let a = sh_app()?
+        let _ = a.update(.ShowSide { side: .Search })
+        let _ = a.update(.Query { text: "needle" })
+        let _ = a.update(.RunSearch)
+        let _ = a.update(.Hit { y: 1.0 })
+        assert a.editor.tabs[0].selected_text() == "needle"
+        let _ = a.update(.Hit { y: 9000.0 })
+        assert a.editor.tabs.len() == 1
+    }
+}
+
+test "unsaved changes are only lost when the user says so" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let a = sh_app()?
+        assert a.open_file("r/a.txt")
+        let _ = a.update(.Text { text: "x" })
+        assert !sh_has_quit(a.update(.Quit))
+        let _ = a.update(.Text { text: "ignored while the question is open" })
+        let _ = a.update(.KeepOpen)
+        assert a.editor.tabs[0].text().starts_with("xone")
+        let _ = a.update(.CloseActive)
+        assert a.has_tab()
+        let _ = a.update(.Discard)
+        assert !a.has_tab()
+        assert sh_has_quit(a.update(.Quit))
+    }
+}
+
+test "scrolling stops at both ends and follows the caret" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let a = sh_app()?
+        std.sys.write_text("r/long.txt", std.text.repeat("line\n", 200))?
+        assert a.open_file("r/long.txt")
+        let _ = a.update(.Wheel { dy: -5.0, dx: 0.0, precise: false })
+        assert a.editor.tabs[0].top == 0
+        let _ = a.update(.Wheel { dy: 9999.0, dx: 0.0, precise: false })
+        assert a.editor.tabs[0].top == 200
+        let _ = a.update(.Key { key: .Home, mods: ui.Mods { cmd: true } })
+        assert a.editor.tabs[0].top == 0
+        let _ = a.update(.Key { key: .End, mods: ui.Mods { cmd: true } })
+        assert a.editor.tabs[0].top + a.editor_rows() == 201
+        // Slow smooth scrolling adds up.
+        let _ = a.update(.Key { key: .Home, mods: ui.Mods { cmd: true } })
+        for _ in 0..10 { let _ = a.update(.Wheel { dy: LINE_H / 4.0, dx: 0.0, precise: true }) }
+        assert a.editor.tabs[0].top == 2
+    }
+}
+
+test "a file that cannot be opened or saved says why" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let a = sh_app()?
+        assert !a.open_file("r/none.txt")
+        assert a.notice.contains("none.txt")
+        std.sys.Fs.write("r/bin", [0xffu8, 0xfeu8])?
+        assert !a.open_file("r/bin")
+        assert a.notice.contains("not UTF-8")
+        assert !a.has_tab()
+    }
+}

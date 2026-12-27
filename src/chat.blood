@@ -1,0 +1,218 @@
+namespace bloodcode.chat
+
+// The chat panel's side of a conversation: sends a question without making the window wait.
+// Each reply is received on a thread of its own, which ends with it. The conversation stays with
+// the caller; the thread gets the request and hands events over through `ChatLink`.
+
+/// What the two threads share while a reply arrives.
+priv struct ChatLink { events: Vec<bloodcode.agent.SseEvent>, stop: bool }
+
+priv linear struct ChatReply {
+    link: std.sync.Shared<std.sync.Mutex<ChatLink>>,
+    thread: std.sys.Thread<bloodcode.agent.ChatEnd>,
+}
+
+pub linear struct ChatWorker { priv chat: bloodcode.agent.Chat, priv reply: Option<ChatReply> }
+
+pub fn ChatWorker.new() -> ChatWorker {
+    ChatWorker { chat: bloodcode.agent.Chat.new(), reply: .None }
+}
+
+pub fn ChatWorker.messages(w: ChatWorker) -> view Vec<bloodcode.agent.ChatMessage> from { w } { w.chat.messages }
+
+/// `Streaming` until `poll` has seen the reply end, also after `cancel`.
+pub fn ChatWorker.status(w: ChatWorker) -> view bloodcode.agent.ChatStatus from { w } { w.chat.status }
+
+/// Sends a question and returns at once: true if it was added to the conversation, false if it was
+/// ignored (a reply is streaming, or the question is blank) or there is no usable key.
+pub fn ChatWorker.ask(mut w: ChatWorker, question: str, context: Option<bloodcode.agent.ChatContext>) -> bool
+    needs { bloodcode.agent.AgentTransport, std.sys.Env, std.sys.Threads }
+{
+    let .Some(request) = w.chat.begin(question, context) else { return false }
+    chat_start(mut w, move request)
+    true
+}
+
+priv fn chat_start(mut w: ChatWorker, move request: bloodcode.agent.ChatRequest)
+    needs { bloodcode.agent.AgentTransport, std.sys.Threads }
+{
+    let link = std.sync.Shared.new_mutex(ChatLink { events: [], stop: false })
+    let started = std.sys.Thread.spawn((move request, link.share()), { move job =>
+        let (request, link) = move job
+        defer std.sync.Shared.release_mutex(move link)
+        request.send(
+            { event => std.sync.Shared.with_mutex(link, { mut l => l.events.push(event.clone()) }) },
+            { => std.sync.Shared.with_mutex(link, { mut l => l.stop }) },
+        )
+    })
+    match move started {
+        .Ok(thread) => {
+            let old = std.mem.replace(mut w.reply, .Some(ChatReply { link: move link, thread: move thread }))
+            // There is none, because `Chat.begin` refuses while a reply streams.
+            if move old is .Some(reply) { chat_end(mut w.chat, move reply) }
+        },
+        .Err(std.sys.Thread.SpawnError { arg, .. }) => {
+            let (_, unused) = move arg
+            std.sync.Shared.release_mutex(move unused)
+            std.sync.Shared.release_mutex(move link)
+            w.chat.finish(bloodcode.agent.ChatEnd { status: .Failed("Could not start a thread for the reply."), refused: false })
+        },
+    }
+}
+
+/// Takes over what has arrived. True if there is something new to draw. Never waits.
+pub fn ChatWorker.poll(mut w: ChatWorker) -> bool {
+    let .Some(reply) = w.reply else { return false }
+    // Asked first: events that arrive before the end are then sure to be taken over.
+    let ended = reply.thread.is_finished()
+    let events = std.sync.Shared.with_mutex(reply.link, { mut l => std.mem.take(mut l.events) })
+    for event in events { w.chat.apply(event) }
+    if ended && std.mem.replace(mut w.reply, .None) is .Some(done) { chat_end(mut w.chat, move done) }
+    ended || !events.is_empty()
+}
+
+/// Waits for the thread and ends the reply.
+priv fn chat_end(mut chat: bloodcode.agent.Chat, move reply: ChatReply) {
+    let ChatReply { link, thread } = move reply
+    chat.finish(std.sys.Thread.join(move thread))
+    std.sync.Shared.release_mutex(move link)
+}
+
+/// Asks the reply to stop and returns at once. `poll` sees it end within about a tenth of a second.
+/// What has arrived stays in the conversation.
+pub fn ChatWorker.cancel(mut w: ChatWorker) {
+    if w.reply is .Some(reply) { std.sync.Shared.with_mutex(reply.link, { mut l => l.stop = true }) }
+}
+
+/// Stops a reply that is still arriving, and waits until curl is gone.
+pub fn ChatWorker.close(move w: ChatWorker) {
+    w.cancel()
+    let ChatWorker { chat, reply } = move w
+    if move reply is .Some(r) { chat_end(mut chat, move r) }
+}
+
+// ---- Tests: a real curl against a server on localhost that answers one request. The key is fake.
+
+priv struct ChatTestPlan { chunks: Vec<str>, hold: bool }
+
+/// Sends the chunks and returns the request. `hold` keeps the reply open until curl hangs up.
+priv fn chat_test_serve(move listener: std.os.Fd, plan: ChatTestPlan) -> str needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move listener)
+    let got = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        while !std.text.from_utf8_lossy(got.view_of()).ends_with("}]}") {
+            if std.sys.Net.recv_upto(fd, mut got, 65536)? == 0 { break }
+        }
+        for chunk in plan.chunks { std.sys.Net.send(fd, std.bytes.of_str(chunk).view_of())? }
+        while plan.hold && std.sys.Net.recv_upto(fd, mut got, 1)? > 0 {}
+    } catch { std.sys.IoError { .. } => got.push_str(" (connection lost)") }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn chat_test_text(text: str) -> str {
+    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"$text\"}}\n\n"
+}
+
+/// Asks through a server on a free port. The thread returns the request that the server got.
+priv fn chat_test_ask(mut w: ChatWorker, question: str, plan: ChatTestPlan) -> std.sys.Thread<str>
+    needs { bloodcode.agent.AgentTransport, std.sys.Env, std.sys.Threads, std.sys.Net } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    if w.chat.begin(question, .None) is .Some(request) {
+        request.url = "http://127.0.0.1:$port/v1/messages"
+        chat_start(mut w, move request)
+    }
+    match std.sys.Thread.spawn((move listener, plan.clone()), { move job => let (l, p) = move job; chat_test_serve(move l, p) }) {
+        .Ok(thread) => thread,
+        .Err(std.sys.Thread.SpawnError { arg, error }) => { let (l, _) = move arg; std.sys.Net.close_quiet(move l); fail error }
+    }
+}
+
+/// Polls until `done`, at most ten seconds.
+priv fn chat_test_until(mut w: ChatWorker, done: ChatWorker -> bool) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10000000000
+    while std.sys.Clock.now() < deadline {
+        let _ = w.poll()
+        if done(w) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn chat_test_last(w: ChatWorker) -> str {
+    let messages = w.messages()
+    messages[messages.len() - 1].text.clone()
+}
+
+priv const CHAT_TEST_OK: str = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n"
+
+@timeout(ms: 30000)
+test "a reply arrives piece by piece, and a stopped one can be followed by the next question" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Env.Test, bloodcode.agent.AgentCurl } {
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-test-SECRET")
+        let w = ChatWorker.new()
+        defer w.close()
+
+        // The server returns only once curl has hung up.
+        let silent = ChatTestPlan { chunks: [CHAT_TEST_OK, chat_test_text("Hel")], hold: true }
+        let server = chat_test_ask(mut w, "One", silent)?
+        assert chat_test_until(mut w, { w => chat_test_last(w) == "Hel" })
+        assert !w.ask("Too soon", .None)
+        assert !w.poll()
+        w.cancel()
+        assert chat_test_until(mut w, { w => w.status() != .Streaming })
+        assert w.status() == .Stopped
+        assert std.sys.Thread.join(move server).contains("x-api-key: sk-test-SECRET\r\n")
+        assert chat_test_last(w) == "Hel"
+
+        let end = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+        let full = ChatTestPlan { chunks: [CHAT_TEST_OK, chat_test_text("Hé"), chat_test_text("llo"), end], hold: false }
+        let server = chat_test_ask(mut w, "Two", full)?
+        assert chat_test_until(mut w, { w => w.status() != .Streaming })
+        assert w.status() == .Idle
+        assert chat_test_last(w) == "Héllo"
+        let request = std.sys.Thread.join(move server)
+        assert request.ends_with("[{\"role\":\"user\",\"content\":\"One\"},{\"role\":\"assistant\",\"content\":\"Hel\"},{\"role\":\"user\",\"content\":\"Two\"}]}")
+    }
+}
+
+@timeout(ms: 30000)
+test "closing in the middle of a reply ends curl" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Env.Test, bloodcode.agent.AgentCurl } {
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-test-SECRET")
+        let server = {
+            let w = ChatWorker.new()
+            defer w.close()
+            let server = chat_test_ask(mut w, "One", ChatTestPlan { chunks: [CHAT_TEST_OK, chat_test_text("Hel")], hold: true })?
+            assert chat_test_until(mut w, { w => chat_test_last(w) == "Hel" })
+            server
+        }
+        let _ = std.sys.Thread.join(move server)
+    }
+}
+
+@timeout(ms: 30000)
+test "HTTP errors and broken replies are failures" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Env.Test, bloodcode.agent.AgentCurl } {
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-test-SECRET")
+        let w = ChatWorker.new()
+        defer w.close()
+        let body = "{\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key sk-test-SECRET\"}}"
+        let refused = ChatTestPlan { chunks: ["HTTP/1.1 401 Unauthorized\r\ncontent-length: ${body.len()}\r\n\r\n$body"], hold: false }
+        let server = chat_test_ask(mut w, "One", refused)?
+        assert chat_test_until(mut w, { w => w.status() != .Streaming })
+        let _ = std.sys.Thread.join(move server)
+        assert w.status() == .Failed("HTTP 401: authentication_error: bad key [API key]")
+        assert w.messages().len() == 1
+
+        let cut = ChatTestPlan { chunks: ["HTTP/1.1 200 OK\r\ncontent-length: 999\r\n\r\n", chat_test_text("Hel")], hold: false }
+        let server = chat_test_ask(mut w, "Two", cut)?
+        assert chat_test_until(mut w, { w => w.status() != .Streaming })
+        let _ = std.sys.Thread.join(move server)
+        assert w.status() is .Failed(why) && why.starts_with("The request failed: curl: (18)")
+        assert chat_test_last(w) == "Hel"
+    }
+}

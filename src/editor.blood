@@ -51,6 +51,9 @@ pub struct Tab {
     priv joining: bool,
     /// `states[i]` is the highlighter's state before line `i * ED_STATE_EVERY`.
     priv states: Vec<bloodcode.highlight.LexState>,
+    /// First visible line and cell; the shell scrolls them.
+    pub top: u64,
+    pub left: u64,
 }
 
 pub struct Editor { pub tabs: Vec<Tab>, pub active: u64 }
@@ -68,6 +71,8 @@ pub fn Tab.from_text(path: str, move text: str) -> Tab {
         saved: .Some(0),
         joining: false,
         states: [bloodcode.highlight.LexState.start()],
+        top: 0,
+        left: 0,
     }
 }
 
@@ -88,6 +93,9 @@ pub fn Tab.caret_line_col(t: Tab) -> (u64, u64) {
     let line = t.buffer.line_at(t.caret)
     (line, ed_chars(t.buffer.slice(t.buffer.line_start(line), t.caret)))
 }
+
+/// The caret's line up to the caret.
+pub fn Tab.text_before_caret(t: Tab) -> str { t.buffer.slice(t.buffer.line_start(t.buffer.line_at(t.caret)), t.caret) }
 
 // ---- Editing ----
 
